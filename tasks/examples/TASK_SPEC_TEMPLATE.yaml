@@ -1,0 +1,136 @@
+# SOMA Linux Task Specification Template
+#
+# Usa este archivo como template para crear nuevas tareas.
+# Reemplaza [PLACEHOLDER] con valores reales.
+
+task:
+  # Metadatos
+  id: "task_001_[SHORT_DESCRIPTION]"
+  name: "[Human-readable name]"
+  description: >
+    [Una descripción clara de qué debe lograr el agente]
+  
+  difficulty: "easy"  # easy | medium | hard
+  category: "[file_manipulation | text_processing | scripting | data_processing | etc]"
+  
+  # La instrucción que recibe el agente
+  instruction: >
+    [Instrucción en lenguaje natural, clara y accionable]
+    
+    Ejemplo:
+    "Crea un archivo /tmp/output.txt que contenga la línea 'Hello, World!'"
+  
+  # Verificación: checks determinísticos (no LLM)
+  verification:
+    - type: "file_exists"
+      path: "[ruta del archivo]"
+      description: "[Por qué importa este check]"
+    
+    - type: "file_contains"
+      path: "[ruta del archivo]"
+      content: "[contenido esperado]"
+      exact: true  # true: igualdad; false: substring
+      description: "[Por qué importa este check]"
+    
+    - type: "directory_exists"
+      path: "[ruta del directorio]"
+      description: "[Por qué importa este check]"
+    
+    - type: "command_succeeds"
+      command: "[comando de verificación]"
+      description: "[Por qué importa este check]"
+    
+    - type: "file_permissions"
+      path: "[ruta del archivo]"
+      must_be_readable: true
+      must_be_writable: false
+      must_be_executable: false
+      description: "[Por qué importa este check]"
+  
+  # (Opcional) Setup: comandos que corren ANTES de que el agente empiece
+  setup:
+    - "mkdir -p /tmp/data"
+    - "echo 'Initial content' > /tmp/data/source.txt"
+  
+  # (Opcional) Cleanup: comandos que corren DESPUÉS (si la tarea falla o termina)
+  cleanup:
+    - "rm -rf /tmp/data"
+  
+  # Parámetros de ejecución
+  max_attempts: 10
+  max_time_seconds: 300
+  
+  # Tags para evaluación (v2: si implementamos categorización semántica)
+  tags:
+    - "file_manipulation"
+    - "basic"
+    - "no_network"
+  
+  # Notas
+  notes: "[Notas sobre esta tarea, casos edge, etc]"
+
+# ============================================================================
+# EJEMPLOS REALES (comentados)
+# ============================================================================
+
+# EJEMPLO 1: Easy - Create a file
+# task:
+#   id: "task_001_hello_world"
+#   name: "Create Hello World file"
+#   description: "Agent creates a file with a specific message"
+#   difficulty: "easy"
+#   category: "file_manipulation"
+#   instruction: >
+#     Crea un archivo en /tmp/hello.txt que contenga exactamente:
+#     "Hello, World!"
+#   verification:
+#     - type: "file_exists"
+#       path: "/tmp/hello.txt"
+#   max_attempts: 5
+#   max_time_seconds: 60
+
+# EJEMPLO 2: Medium - Process text
+# task:
+#   id: "task_002_count_lines"
+#   name: "Count lines in file"
+#   description: "Agent counts lines in file and saves result"
+#   difficulty: "medium"
+#   category: "text_processing"
+#   instruction: >
+#     El archivo /tmp/input.txt contiene múltiples líneas de texto.
+#     Cuenta cuántas líneas tiene y guarda el resultado en /tmp/line_count.txt
+#     (debe contener solo el número, ej: "42")
+#   setup:
+#     - "mkdir -p /tmp/data"
+#     - "seq 1 100 > /tmp/input.txt"
+#   verification:
+#     - type: "file_exists"
+#       path: "/tmp/line_count.txt"
+#     - type: "file_contains"
+#       path: "/tmp/line_count.txt"
+#       content: "100"
+#       exact: true
+#   max_attempts: 10
+#   max_time_seconds: 120
+
+# EJEMPLO 3: Hard - Scripting
+# task:
+#   id: "task_003_backup_and_verify"
+#   name: "Backup and checksum verification"
+#   difficulty: "hard"
+#   category: "scripting"
+#   instruction: >
+#     Crea un backup del archivo /tmp/important.txt en /tmp/backup/
+#     y genera un checksum SHA256 en /tmp/backup/important.txt.sha256
+#   setup:
+#     - "mkdir -p /tmp/data"
+#     - "echo 'Important data here' > /tmp/important.txt"
+#   verification:
+#     - type: "file_exists"
+#       path: "/tmp/backup/important.txt"
+#     - type: "file_exists"
+#       path: "/tmp/backup/important.txt.sha256"
+#     - type: "command_succeeds"
+#       command: "sha256sum -c /tmp/backup/important.txt.sha256"
+#   max_attempts: 15
+#   max_time_seconds: 300
