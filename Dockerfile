@@ -19,11 +19,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copiar código del proyecto
 COPY . .
 
-# Crear directorio para workspace (donde corre el sandbox local)
-RUN mkdir -p /app/workspace
+# Crear directorios necesarios
+RUN mkdir -p /app/workspace /app/logs /app/data /app/results /app/tools
 
-# Exponemos puerto si es necesario (para futuras APIs)
-EXPOSE 8000
+# Hacer entrypoint ejecutable
+RUN chmod +x entrypoint.sh
+
+# Usar entrypoint.sh
+ENTRYPOINT ["bash", "entrypoint.sh"]
 
 # Por defecto, ejecutar tests
 CMD ["pytest", "tests/unit/test_sandbox_fase1.py", "-xvs"]
