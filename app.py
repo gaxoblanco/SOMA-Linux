@@ -179,6 +179,7 @@ with tab1:
             ("📄 Crear archivo", "crea un archivo hola_mundo.txt con contenido hola como estas?"),
             ("📁 Crear carpeta", "crea una carpeta carpeta_nueva con un archivo file.txt"),
             ("➡️ Mover archivo a la carpeta", "mueve hola_mundo.txt a la carpeta carpeta_nueva"),
+            ("👁️ Leer archivo de la carpeta", "muestra el contenido de carpeta_nueva/hola_mundo"),
         ]
 
         for label, suggested_cmd in SUGGESTIONS:
