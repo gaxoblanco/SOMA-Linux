@@ -1,46 +1,66 @@
-# SOMA Linux - Dependencias de Python
-
-# ============================================================================
-# CORE
-# ============================================================================
-
-docker==7.0.0              # Docker SDK for Python
-pydantic==2.5.0            # Data validation
-python-dotenv==1.0.0       # .env file support
-pyyaml==6.0.1              # YAML parsing (for task specs)
-
-# ============================================================================
-# LLM PROVIDERS (especificar los que uses)
+# ==================== SOMA AGENT - DEPENDENCIAS ====================
+# 
+# Instalar con:
+#   pip install -r requirements.txt
+#
 # ============================================================================
 
-# OpenAI
-openai==1.3.5
+# --- AGENTE (simple_chatbot_improved.py) ---
+requests==2.31.0                 # HTTP requests (OLLAMA, LLMs)
 
-# Anthropic
-anthropic==0.25.0
+# --- BACKEND (Opcional - no se usa en HF Spaces)
+# fastapi==0.109.0              # Framework web (descomentar si usas backend.py)
+# uvicorn==0.27.0               # ASGI server
 
-# HuggingFace (opcional, para modelos open-source)
-# huggingface-hub==0.19.0
+# --- FRONTEND (dashboard.py - Streamlit integrado en app.py) ---
+streamlit==1.32.0                # Interface web interactiva
+
+# --- DATA PROCESSING ---
+pandas==2.1.0                    # Manipulación de datos (CSV, Excel)
+python-multipart==0.0.6          # Multipart form data para uploads
+
+# --- LLM PROVIDERS (Múltiples opciones) ---
+openai==1.3.5                    # Para OpenAI (GPT-3.5, GPT-4)
+anthropic==0.25.0                # Para Anthropic Claude
+# FIX (Paso 6): 0.19.0 es anterior a "Inference Providers" y no tiene
+# client.chat.completions.create(). Se sube a una versión reciente.
+huggingface-hub>=1.20.0          # Para HuggingFace Inference API (chat completions)
+
+# --- UTILITIES ---
+python-dotenv==1.0.0             # Cargar variables de entorno
+pyyaml==6.0.1                    # YAML parsing
+
+# --- LOGGING ---
+python-json-logger==2.0.7        # Structured JSON logging
 
 # ============================================================================
-# TESTING
+# NOTAS
 # ============================================================================
-
-pytest==7.4.3              # Test framework
-pytest-cov==4.1.0          # Coverage reports
-pytest-timeout==2.2.0      # Timeout handling
-pytest-mock==3.12.0        # Mocking utilities
-
-# ============================================================================
-# LOGGING & DATA
-# ============================================================================
-
-python-json-logger==2.0.7  # Structured JSON logging
-
-# ============================================================================
-# UTILITIES
-# ============================================================================
-
-# (Agregar si necesitas específicamente)
-# requests==2.31.0         # HTTP client
-# sqlalchemy==2.0.0        # Database ORM (si usas)
+#
+# PARA HUGGING FACE SPACES:
+#   - No es necesario OLLAMA
+#   - Usa OpenAI, Anthropic o HuggingFace API
+#   - API Keys guardadas en HF Spaces → Secrets
+#
+# PARA DESARROLLO LOCAL:
+#   - Puedes usar OLLAMA (no necesita API key)
+#   - O usar OpenAI/Anthropic con API Key
+#
+# AGENTES SOPORTADOS (en orden de preferencia):
+#   1. OPENAI_API_KEY → openai.ChatCompletion (GPT-3.5/GPT-4)
+#   2. ANTHROPIC_API_KEY → anthropic.Anthropic (Claude)
+#   3. HUGGINGFACE_API_KEY → huggingface_hub.InferenceClient
+#   4. OLLAMA_HOST → requests (fallback local)
+#
+# PARA ACTIVAR OPENAI:
+#   export OPENAI_API_KEY=sk-...
+#   python app.py
+#
+# PARA ACTIVAR ANTHROPIC:
+#   export ANTHROPIC_API_KEY=sk-ant-...
+#   python app.py
+#
+# PARA ACTIVAR OLLAMA LOCAL:
+#   docker-compose up
+#   (detecta OLLAMA_HOST automáticamente)
+#
