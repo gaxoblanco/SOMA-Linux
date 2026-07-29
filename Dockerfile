@@ -1,32 +1,33 @@
 FROM python:3.11-slim
 
-# Establecer working directory
+# Set working directory
 WORKDIR /app
 
-# Instalar dependencias del sistema
+# Install system dependencies
 RUN apt-get update && apt-get install -y \
-    git \
-    curl \
     build-essential \
+    curl \
+    git \
     && rm -rf /var/lib/apt/lists/*
 
-# Copiar requirements
+# Copy requirements
 COPY requirements.txt .
 
-# Instalar dependencias Python
+# Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copiar código del proyecto
-COPY . .
+# Copy application files (SOLO lo necesario)
+COPY simple_chatbot.py .
+COPY app.py .
 
-# Crear directorios necesarios
-RUN mkdir -p /app/workspace /app/logs /app/data /app/results /app/tools
+# Create workspace directory
+RUN mkdir -p /app/workspace
 
-# Hacer entrypoint ejecutable
-RUN chmod +x entrypoint.sh
+# Expose port for Streamlit
+EXPOSE 7860
 
-# Usar entrypoint.sh
-ENTRYPOINT ["bash", "entrypoint.sh"]
+# Health check
+HEALTHCHECK CMD curl --fail http://localhost:7860/_stcore/health || exit 1
 
-# Por defecto, ejecutar tests
-CMD ["pytest", "tests/unit/test_sandbox_fase1.py", "-xvs"]
+# Run Streamlit app
+CMD ["streamlit", "run", "app.py", "--server.port=7860", "--server.address=0.0.0.0"]

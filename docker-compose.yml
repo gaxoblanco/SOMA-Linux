@@ -1,39 +1,30 @@
 version: '3.8'
 
 services:
-  soma-linux:
+  # ==================== SOMA AGENT APP ====================
+  
+  soma-agent:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: soma-linux
-    
-    # Volúmenes: código + logs/data/results
+    container_name: soma-agent-app
+    ports:
+      - "7860:7860"  # Streamlit
+    env_file:
+      - .env
     volumes:
-      - .:/app                        # Código
-      - soma-workspace:/app/workspace # Workspace Docker
-      - ./logs:/app/logs             # Logs se guardan en host
-      - ./data:/app/data             # Datos se guardan en host
-      - ./results:/app/results       # Resultados se guardan en host
-    
-    # Variables de entorno
-    environment:
-      - PYTHONUNBUFFERED=1
-      - LOG_LEVEL=INFO
-      - LLM_PROVIDER=ollama
-      - OLLAMA_HOST=http://host.docker.internal:11434
-    
-    # Red
-    networks:
-      - soma-network
-    
-    # Interactivo
-    stdin_open: true
-    tty: true
-
-volumes:
-  soma-workspace:
-    driver: local
-
-networks:
-  soma-network:
-    driver: bridge
+      - ./workspace:/app/workspace
+      - ./simple_chatbot.py:/app/simple_chatbot.py
+      - ./app.py:/app/app.py
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7860/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
