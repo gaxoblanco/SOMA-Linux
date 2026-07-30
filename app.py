@@ -32,7 +32,6 @@ except ImportError:
 
 
 # ==================== CONFIGURACIÓN ====================
-
 st.set_page_config(
     page_title="SOMA Agent",
     page_icon="🤖",
@@ -65,6 +64,9 @@ if "current_path" not in st.session_state:
 if "prefill_command" in st.session_state:
     st.session_state["command_input"] = st.session_state.pop("prefill_command")
 
+if st.session_state.pop("clear_input", False):
+    st.session_state["command_input"] = ""
+
 
 # ==================== HELPERS DE UI ====================
 
@@ -85,8 +87,18 @@ def render_logs(container, historial: List[Dict], limit: int = 8):
             hora = timestamp.split("T")[1][:8] if "T" in timestamp else "N/A"
             ok = h.get("exit_code", 1) == 0
             icono = "✅" if ok else "❌"
+            cmd = h.get("command", "")[:60]
 
-            st.text(f"[{hora}] {icono} {h.get('command', '')}")
+            # Info de intentos y confianza (Etapa 4)
+            attempts = h.get("attempts", 1)
+            confidence = h.get("confidence", 0)
+            extra = ""
+            if attempts > 1:
+                extra = f" ({attempts} intentos)"
+            if confidence > 0:
+                extra += f" [{confidence:.0%}]"
+
+            st.text(f"[{hora}] {icono} {cmd}{extra}")
 
             if h.get("files_created"):
                 st.caption(f"   ✨ Creado: {', '.join(h['files_created'])}")
@@ -184,10 +196,13 @@ with tab1:
 
         for label, suggested_cmd in SUGGESTIONS:
             if st.button(label, key=f"sugg_{label}", use_container_width=True):
-                # No ejecuta directo: solo precarga el input, el usuario
-                # confirma con "Enviar". Evita sorpresas / ejecuciones accidentales.
                 st.session_state["prefill_command"] = suggested_cmd
                 st.rerun()
+
+        st.markdown("---")
+        if st.button("↩️ Deshacer último comando", use_container_width=True):
+            st.session_state["prefill_command"] = "devuelve el archivo hola_mundo a su origen"
+            st.rerun()
 
     # ---------------------------------------------------------
     # EJECUCIÓN — a propósito ANTES de dibujar el explorador.
@@ -207,11 +222,15 @@ with tab1:
         # st.spinner = feedback de carga real: se muestra mientras la
         # llamada (bloqueante) al LLM + ejecución del comando está en
         # curso, y desaparece sola al terminar.
-        with st.spinner("🔄 Generando comando y ejecutando..."):
+        with st.spinner("🔄 Ejecutando (reintenta automáticamente si falla)..."):
             # FIX (Paso 10): execute_command ahora devuelve 3 valores:
             # la respuesta en lenguaje natural (interpretada por el LLM),
             # el exit_code, y el output crudo del comando bash.
             respuesta, exit_code, output = st.session_state.agent.execute_command(user_input)
+
+        # Marcar para limpiar el input en el próximo rerun
+        # (no se puede modificar command_input después de instanciar el widget)
+        st.session_state["clear_input"] = True
 
         # Necesitamos el comando real (ej: "ls carpeta") para decidir cómo
         # mostrar el resultado (Paso 12). execute_command no lo devuelve
@@ -239,6 +258,7 @@ with tab1:
 
         try:
             items = sorted(os.listdir(st.session_state.current_path))
+            items = [i for i in items if not i.startswith(".soma_")]
 
             if not items:
                 st.caption("Carpeta vacía")
