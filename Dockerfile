@@ -1,33 +1,32 @@
 FROM python:3.11-slim
 
-# Set working directory
 WORKDIR /app
 
-# Install system dependencies
+# System dependencies
 RUN apt-get update && apt-get install -y \
     build-essential \
     curl \
     git \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements
+# Python dependencies
 COPY requirements.txt .
-
-# Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application files (SOLO lo necesario)
+# Application files
+COPY soma/ ./soma/
 COPY simple_chatbot.py .
 COPY app.py .
 
-# Create workspace directory
-RUN mkdir -p /app/workspace
+# Streamlit config
+RUN mkdir -p /app/.streamlit
+COPY config.toml /app/.streamlit/config.toml
 
-# Expose port for Streamlit
+# Workspace con permisos abiertos (Render corre como no-root)
+RUN mkdir -p /app/workspace && chmod 777 /app/workspace
+
 EXPOSE 7860
 
-# Health check
 HEALTHCHECK CMD curl --fail http://localhost:7860/_stcore/health || exit 1
 
-# Run Streamlit app
 CMD ["streamlit", "run", "app.py", "--server.port=7860", "--server.address=0.0.0.0"]
