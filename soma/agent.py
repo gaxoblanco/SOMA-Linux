@@ -51,6 +51,26 @@ class ImprovedAgent:
         """
         from soma.prompts import build_retry_prompt
 
+        # Detectar pedidos de deshacer en lenguaje natural.
+        # Usamos regex con \b (word boundary) para evitar falsos positivos
+        # como "mundo" matcheando "undo" o "recuperación" matcheando "recupera".
+        import re
+        undo_patterns = [
+            r"\bdeshacer\b", r"\bdeshace\b", r"\bdeshacé\b",
+            r"\bundo\b",
+            r"\brevertir\b", r"\brevertí\b",
+            r"\brecupera\b", r"\brestaurá\b", r"\brestaura\b",
+            r"\bdevuelve\b", r"\bdevolvé\b",
+        ]
+        text_lower = user_input.lower()
+        is_undo = any(re.search(p, text_lower) for p in undo_patterns)
+        if is_undo:
+            try:
+                msg = self.undo_last()
+            except Exception as e:
+                msg = f"❌ Error al deshacer: {e}"
+            return msg, 0, ""
+
         max_attempts = config.MAX_RETRIES
         previous_attempts = []
         prompt_for_llm = user_input
@@ -60,6 +80,11 @@ class ImprovedAgent:
         output = ""
         exit_code = 1
         verification = {"verified": False, "confidence": 0}
+
+        # Guardar backup ANTES de ejecutar (para que undo pueda
+        # restaurar archivos borrados o modificados)
+        pre_state = filesystem.get_state()
+        undo_module.save_backup(len(self.historial) + 1, pre_state)
 
         for attempt in range(1, max_attempts + 1):
 
