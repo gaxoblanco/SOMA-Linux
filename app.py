@@ -21,23 +21,26 @@ import os
 from datetime import datetime
 from typing import Dict, List
 
-# ==================== IMPORTS DEL AGENTE ====================
-
-try:
-    from simple_chatbot import ImprovedAgent
-    AGENT_AVAILABLE = True
-except ImportError:
-    AGENT_AVAILABLE = False
-    st.error("❌ No se pudo cargar el agente. Verificar simple_chatbot.py")
-
-
-# ==================== CONFIGURACIÓN ====================
+# set_page_config DEBE ser la primera llamada a Streamlit,
+# antes de cualquier st.error, st.session_state, etc.
 st.set_page_config(
     page_title="SOMA Agent",
     page_icon="🤖",
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+# ==================== IMPORTS DEL AGENTE ====================
+
+try:
+    from simple_chatbot import ImprovedAgent
+    AGENT_AVAILABLE = True
+except Exception as e:
+    AGENT_AVAILABLE = False
+    st.error(f"❌ No se pudo cargar el agente: {e}")
+
+
+# ==================== CONFIGURACIÓN ====================
 
 # CSS personalizado
 st.markdown("""
@@ -160,7 +163,7 @@ st.success("✅ Agente conectado y listo")
 
 # ==================== PESTAÑAS ====================
 
-tab1, tab2 = st.tabs(["🤖 Agent", "📊 Data Explorer"])
+tab1, tab2, tab3 = st.tabs(["🤖 Agent", "📊 Data Explorer", "🏆 Benchmarks"])
 
 with tab1:
 
@@ -411,6 +414,197 @@ with tab2:
 
     else:
         st.info("No hay archivos de datos (.json, .csv, .jsonl) en /app/workspace/")
+
+
+# ==================== PESTAÑA 3: BENCHMARKS ====================
+
+with tab3:
+    st.subheader("🏆 Benchmark Results")
+
+    # Cargar datos
+    RUNS_DIR = os.path.join(os.path.dirname("/app/workspace"), "data", "runs")
+    benchmark_runs = []
+
+    if os.path.isdir(RUNS_DIR):
+        for fname in sorted(os.listdir(RUNS_DIR)):
+            if fname.endswith(".json"):
+                try:
+                    with open(os.path.join(RUNS_DIR, fname), "r") as f:
+                        benchmark_runs.append(json.load(f))
+                except Exception:
+                    pass
+
+    if not benchmark_runs:
+        st.info(
+            "No hay corridas de benchmark todavía. "
+            "Corré desde consola:\n\n"
+            "`docker-compose run soma-agent python -m soma.benchmark run --model qwen2.5:7b`"
+        )
+    else:
+        # Agrupar por modelo
+        from collections import defaultdict
+        runs_by_model = defaultdict(list)
+        for run in benchmark_runs:
+            runs_by_model[run.get("model", "unknown")].append(run)
+
+        models = sorted(runs_by_model.keys())
+        total_runs = len(benchmark_runs)
+
+        st.caption(f"{total_runs} corridas de {len(models)} modelo(s)")
+
+        # ──── MÉTRICAS PRINCIPALES (cards) ────
+
+        def model_avg(model, key):
+            vals = [r.get("summary", {}).get(key, 0) for r in runs_by_model[model]]
+            return sum(vals) / len(vals) if vals else 0
+
+        best_model = max(models, key=lambda m: model_avg(m, "pass_rate"))
+        best_rate = model_avg(best_model, "pass_rate")
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("🏆 Mejor modelo", best_model)
+        c2.metric("✅ Pass Rate", f"{best_rate:.0%}")
+        c3.metric("📊 Modelos", len(models))
+        c4.metric("🔄 Corridas", total_runs)
+
+        st.markdown("---")
+
+        # ──── TABLA COMPARATIVA ────
+
+        st.markdown("### Comparación entre modelos")
+
+        comparison_data = []
+        for model in models:
+            runs = runs_by_model[model]
+            pass_rates = [r["summary"]["pass_rate"] for r in runs]
+            attempts = [r["summary"]["avg_attempts"] for r in runs]
+            confidences = [r["summary"]["avg_confidence"] for r in runs]
+            times = [r["summary"]["avg_time_per_task"] for r in runs]
+
+            avg_pr = sum(pass_rates) / len(pass_rates)
+            std_pr = (sum((x - avg_pr)**2 for x in pass_rates) / len(pass_rates)) ** 0.5 if len(pass_rates) > 1 else 0
+
+            comparison_data.append({
+                "Modelo": model,
+                "Pass Rate": f"{avg_pr:.0%}",
+                "σ": f"±{std_pr:.1%}",
+                "Attempts": f"{sum(attempts)/len(attempts):.1f}",
+                "Confidence": f"{sum(confidences)/len(confidences):.0%}",
+                "Time/Task": f"{sum(times)/len(times):.1f}s",
+                "Runs": len(runs),
+            })
+
+        st.dataframe(comparison_data, use_container_width=True, hide_index=True)
+
+        # ──── GRÁFICO POR CATEGORÍA ────
+
+        st.markdown("### Por categoría")
+
+        # Recopilar categorías de todas las corridas
+        all_categories = set()
+        for run in benchmark_runs:
+            all_categories.update(run.get("summary", {}).get("by_category", {}).keys())
+
+        cat_data = []
+        for cat in sorted(all_categories):
+            row = {"Categoría": cat}
+            for model in models:
+                rates = []
+                for run in runs_by_model[model]:
+                    cat_info = run.get("summary", {}).get("by_category", {}).get(cat, {})
+                    if "pass_rate" in cat_info:
+                        rates.append(cat_info["pass_rate"])
+                row[model] = f"{sum(rates)/len(rates):.0%}" if rates else "—"
+            cat_data.append(row)
+
+        st.dataframe(cat_data, use_container_width=True, hide_index=True)
+
+        # ──── GRÁFICO POR DIFICULTAD ────
+
+        st.markdown("### Por dificultad")
+
+        all_diffs = set()
+        for run in benchmark_runs:
+            all_diffs.update(run.get("summary", {}).get("by_difficulty", {}).keys())
+
+        diff_data = []
+        for diff in ["basic", "intermediate", "advanced"]:
+            if diff not in all_diffs:
+                continue
+            row = {"Dificultad": diff}
+            for model in models:
+                rates = []
+                for run in runs_by_model[model]:
+                    diff_info = run.get("summary", {}).get("by_difficulty", {}).get(diff, {})
+                    if "pass_rate" in diff_info:
+                        rates.append(diff_info["pass_rate"])
+                row[model] = f"{sum(rates)/len(rates):.0%}" if rates else "—"
+            diff_data.append(row)
+
+        st.dataframe(diff_data, use_container_width=True, hide_index=True)
+
+        # ──── TAREAS QUE MÁS FALLAN ────
+
+        st.markdown("### Tareas que más fallan")
+
+        failure_counts = defaultdict(lambda: {"count": 0, "goal": "", "total": 0})
+        for run in benchmark_runs:
+            for f in run.get("summary", {}).get("failures", []):
+                tid = f["id"]
+                failure_counts[tid]["count"] += 1
+                failure_counts[tid]["goal"] = f.get("goal", "")
+                failure_counts[tid]["total"] = total_runs
+
+        if failure_counts:
+            failure_list = sorted(failure_counts.items(), key=lambda x: -x[1]["count"])
+            failure_data = []
+            for tid, info in failure_list[:10]:
+                pct = info["count"] / total_runs * 100
+                failure_data.append({
+                    "Tarea": tid,
+                    "Descripción": info["goal"][:50],
+                    "Fallos": f"{info['count']}/{total_runs}",
+                    "% Fallo": f"{pct:.0f}%",
+                })
+            st.dataframe(failure_data, use_container_width=True, hide_index=True)
+        else:
+            st.success("🎉 Ninguna tarea falló en ninguna corrida")
+
+        # ──── HISTORIAL DE CORRIDAS ────
+
+        with st.expander("📋 Historial de corridas"):
+            for run in reversed(benchmark_runs):
+                ts = run.get("timestamp", "?")[:19]
+                model = run.get("model", "?")
+                s = run.get("summary", {})
+                rate = s.get("pass_rate", 0)
+                passed = s.get("passed", 0)
+                total = s.get("total", 0)
+                time_s = s.get("total_time", 0)
+
+                icon = "🏆" if rate >= 0.9 else "✅" if rate >= 0.7 else "⚠️"
+                st.text(f"{icon} {ts}  {model:15s}  {rate:.0%} ({passed}/{total})  {time_s:.0f}s")
+
+        # ──── DETALLE DE UNA CORRIDA ────
+
+        with st.expander("🔍 Detalle de una corrida"):
+            run_options = [
+                f"{r.get('timestamp', '?')[:19]} — {r.get('model', '?')} — {r.get('summary', {}).get('pass_rate', 0):.0%}"
+                for r in benchmark_runs
+            ]
+            selected_idx = st.selectbox("Seleccionar corrida:", range(len(run_options)), format_func=lambda i: run_options[i])
+
+            if selected_idx is not None:
+                selected_run = benchmark_runs[selected_idx]
+
+                for task in selected_run.get("tasks", []):
+                    icon = "✅" if task["status"] == "pass" else "❌"
+                    attempts = task.get("attempts", 1)
+                    conf = task.get("confidence", 0)
+                    time_t = task.get("time_seconds", 0)
+                    extra = f" ({attempts} intentos)" if attempts > 1 else ""
+
+                    st.text(f"{icon} {task['id']} {task['goal'][:45]:45s} {conf:.0%} {time_t:.1f}s{extra}")
 
 
 # ==================== FOOTER ====================
