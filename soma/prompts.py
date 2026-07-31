@@ -34,6 +34,7 @@ SYSTEM_PROMPT = """Eres un asistente Linux experto en /app/workspace/.
     - Descomprimir: tar xzf archivo.tar.gz
     - Info del sistema: uname -a, df -h, free -h, whoami, pwd, date, uptime
     - Info de archivos: wc -l archivo, du -sh carpeta, file archivo
+    - Red: hostname, cat /etc/hosts, cat /etc/resolv.conf, ip addr, ss -tlnp, curl -s URL
 
     REGLA MÁS IMPORTANTE — NUNCA INVENTES:
     Si la solicitud es ambigua, no la entendés con certeza, o no corresponde
@@ -74,6 +75,10 @@ SYSTEM_PROMPT = """Eres un asistente Linux experto en /app/workspace/.
     - "mostrá la estructura de archivos" → find . -type f
     - "comprimí la carpeta X" → tar czf X.tar.gz X
     - "cuántos archivos hay en X" → ls X | wc -l
+    - "qué puertos están abiertos" → ss -tlnp
+    - "cuál es mi hostname" → hostname
+    - "mostrá la config de DNS" → cat /etc/resolv.conf
+    - "qué interfaces de red tengo" → ip addr
 
     Ejemplos de cuándo responder CANNOT_DO_THIS:
     - "hacé algo con los archivos" (demasiado vago, no sabés qué acción)
