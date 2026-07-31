@@ -1,21 +1,17 @@
 """
 soma/verifier.py — Verificación determinista de resultados.
 
-Reutiliza los checks de core/linux/verifier.py (A6) pero adaptados
-para funcionar sin Sandbox (usa os.path directo). Agrega la pieza
-nueva: infer_checks(), que dado un pedido en lenguaje natural,
-infiere qué verificar sin usar el LLM.
-
-Etapa 2 del Plan A:
-  - Después de ejecutar un comando, el Verifier chequea si el
-    resultado es correcto con reglas deterministas.
-  - Si el check falla, la Etapa 3 (LinuxAgent) puede reintentar.
+Dos modos de uso:
+  1. verify(user_input, command) — infiere qué verificar desde el texto
+     del usuario (para el chatbot interactivo).
+  2. verify_task(task, exit_code, output) — usa la spec explícita de
+     verificación definida en tasks.py (para el benchmark runner).
 """
 
 import os
 import re
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from soma import config
 
@@ -23,209 +19,38 @@ logger = logging.getLogger(__name__)
 
 
 # ==================== CHECKS INDIVIDUALES ====================
-# Adaptados de core/linux/verifier.py, sin dependencia de Sandbox.
 
 def check_file_exists(path: str) -> Dict:
-    """Verifica que un archivo existe."""
     full = path if path.startswith("/") else os.path.join(config.WORKSPACE, path)
-    exists = os.path.isfile(full)
-    return {
-        "type": "file_exists",
-        "path": full,
-        "passed": exists,
-        "critical": True,
-    }
+    return {"type": "file_exists", "path": full, "passed": os.path.isfile(full), "critical": True}
 
 
 def check_dir_exists(path: str) -> Dict:
-    """Verifica que un directorio existe."""
     full = path if path.startswith("/") else os.path.join(config.WORKSPACE, path)
-    exists = os.path.isdir(full)
-    return {
-        "type": "dir_exists",
-        "path": full,
-        "passed": exists,
-        "critical": True,
-    }
+    return {"type": "dir_exists", "path": full, "passed": os.path.isdir(full), "critical": True}
 
 
 def check_not_exists(path: str) -> Dict:
-    """Verifica que un path NO existe (para borrados/movidos)."""
     full = path if path.startswith("/") else os.path.join(config.WORKSPACE, path)
-    gone = not os.path.exists(full)
-    return {
-        "type": "not_exists",
-        "path": full,
-        "passed": gone,
-        "critical": True,
-    }
+    return {"type": "not_exists", "path": full, "passed": not os.path.exists(full), "critical": True}
 
 
 def check_content_contains(path: str, expected: str) -> Dict:
-    """Verifica que el archivo contiene el texto esperado."""
     full = path if path.startswith("/") else os.path.join(config.WORKSPACE, path)
     try:
         with open(full, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
-        found = expected.strip() in content
-        return {
-            "type": "content_contains",
-            "path": full,
-            "passed": found,
-            "critical": True,
-            "details": {
-                "expected": expected[:80],
-                "actual_length": len(content),
-            }
-        }
+        return {"type": "content_contains", "path": full, "passed": expected.strip() in content, "critical": True}
     except FileNotFoundError:
-        return {
-            "type": "content_contains",
-            "path": full,
-            "passed": False,
-            "critical": True,
-            "details": {"error": "archivo no encontrado"}
-        }
+        return {"type": "content_contains", "path": full, "passed": False, "critical": True}
 
 
-# ==================== INFERENCIA DE CHECKS ====================
+# ==================== EJECUTOR DE CHECKS ====================
 
-# Patrones que mapean pedidos en lenguaje natural a verificaciones.
-# Cada tupla: (regex del pedido, función que genera los checks).
-# Se evalúan en orden, el primero que matchee gana.
-
-def _normalize(text: str) -> str:
-    """Normaliza texto para matching: minúsculas, sin tildes."""
-    replacements = {
-        "á": "a", "é": "e", "í": "i", "ó": "o", "ú": "u",
-        "ü": "u", "ñ": "n"
-    }
-    text = text.lower()
-    for old, new in replacements.items():
-        text = text.replace(old, new)
-    return text
-
-
-def infer_checks(user_input: str, command: str) -> List[Dict]:
-    """
-    Dado el pedido del usuario y el comando ejecutado, infiere qué
-    verificaciones deterministas aplicar (sin LLM).
-
-    Cubre el 80% de los casos del chatbot:
-      - crear archivo (con o sin contenido)
-      - crear carpeta
-      - borrar archivo/carpeta
-      - mover archivo
-      - copiar archivo
-
-    Para lo que no matchee ningún patrón, devuelve lista vacía
-    (se confía en el exit_code, como antes).
-
-    Args:
-        user_input: pedido original del usuario
-        command: comando bash que se ejecutó
-
-    Returns:
-        Lista de checks a ejecutar (cada uno es un dict con
-        'fn' = función y 'args' = argumentos).
-    """
-    text = _normalize(user_input)
-    checks = []
-
-    # --- CREAR ARCHIVO ---
-    # "crea archivo X con contenido Y"
-    m = re.search(r"crea\w*\s+(?:un\s+)?archivo\s+([\w./\-*]+)\s+con\s+contenido\s+(.+)", text)
-    if m:
-        filename = m.group(1)
-        content = m.group(2).strip()
-        # Agregar .txt si no tiene extensión
-        if "." not in filename:
-            filename += ".txt"
-        checks.append({"fn": check_file_exists, "args": [filename]})
-        checks.append({"fn": check_content_contains, "args": [filename, content]})
-        return checks
-
-    # "crea archivo X" (sin contenido)
-    m = re.search(r"crea\w*\s+(?:un\s+)?archivo\s+([\w./\-*]+)", text)
-    if m:
-        filename = m.group(1)
-        if "." not in filename:
-            filename += ".txt"
-        checks.append({"fn": check_file_exists, "args": [filename]})
-        return checks
-
-    # --- CREAR CARPETA ---
-    m = re.search(r"crea\w*\s+(?:una?\s+)?(?:carpeta|directorio|dir)\s+([\w./\-]+)", text)
-    if m:
-        dirname = m.group(1)
-        checks.append({"fn": check_dir_exists, "args": [dirname]})
-        return checks
-
-    # --- BORRAR ---
-    m = re.search(r"(?:borra|elimina|remove)\w*\s+(?:el\s+|la\s+|un\s+|una\s+)?\s*([\w./\-*]+)", text)
-    if m:
-        target = m.group(1)
-        checks.append({"fn": check_not_exists, "args": [target]})
-        return checks
-
-    # --- MOVER ---
-    m = re.search(r"(?:mueve|mover|mv)\w*\s+([\w./\-*]+)\s+(?:a|hacia|en)\s+(?:la\s+(?:carpeta\s+)?)?([\w./\-]+)", text)
-    if m:
-        source = m.group(1)
-        dest = m.group(2)
-        basename = os.path.basename(source)
-        dest_file = os.path.join(dest, basename) if not dest.endswith(basename) else dest
-        checks.append({"fn": check_not_exists, "args": [source]})
-        checks.append({"fn": check_file_exists, "args": [dest_file]})
-        return checks
-
-    # --- COPIAR ---
-    m = re.search(r"(?:copia|copiar|cp)\w*\s+([\w./\-*]+)\s+(?:a|hacia|en)\s+(?:la\s+(?:carpeta\s+)?)?([\w./\-]+)", text)
-    if m:
-        source = m.group(1)
-        dest = m.group(2)
-        basename = os.path.basename(source)
-        dest_file = os.path.join(dest, basename) if not dest.endswith(basename) else dest
-        checks.append({"fn": check_file_exists, "args": [source]})
-        checks.append({"fn": check_file_exists, "args": [dest_file]})
-        return checks
-
-    # No matcheó ningún patrón → sin verificación extra
-    return checks
-
-
-# ==================== VERIFICACIÓN COMPLETA ====================
-
-def verify(user_input: str, command: str) -> Dict:
-    """
-    Ejecuta las verificaciones inferidas y devuelve un resultado
-    con status y confianza, compatible con el formato de
-    core/linux/verifier.py.
-
-    Args:
-        user_input: pedido original del usuario
-        command: comando bash que se ejecutó
-
-    Returns:
-        {
-            "verified": bool (True si todos los checks críticos pasaron),
-            "confidence": float (0.0-1.0),
-            "checks": [...],
-            "checks_total": int,
-            "checks_passed": int,
-        }
-    """
-    checks_to_run = infer_checks(user_input, command)
-
+def _run_checks(checks_to_run: list) -> Dict:
+    """Ejecuta una lista de checks y devuelve el resultado consolidado."""
     if not checks_to_run:
-        # Sin checks inferidos → no podemos verificar, confiamos en exit_code
-        return {
-            "verified": True,
-            "confidence": 0.5,
-            "checks": [],
-            "checks_total": 0,
-            "checks_passed": 0,
-        }
+        return {"verified": True, "confidence": 0.5, "checks": [], "checks_total": 0, "checks_passed": 0}
 
     results = []
     for spec in checks_to_run:
@@ -236,7 +61,10 @@ def verify(user_input: str, command: str) -> Dict:
     critical_passed = sum(1 for r in critical if r["passed"])
     total_passed = sum(1 for r in results if r["passed"])
 
-    if critical_passed == len(critical):
+    if not critical:
+        verified = total_passed == len(results)
+        confidence = 0.9 if verified else 0.5
+    elif critical_passed == len(critical):
         verified = True
         confidence = 0.9 + (0.1 * total_passed / len(results))
     elif critical_passed > 0:
@@ -258,3 +86,127 @@ def verify(user_input: str, command: str) -> Dict:
         "checks_total": len(results),
         "checks_passed": total_passed,
     }
+
+
+# ==================== HELPERS PARA verify_task ====================
+
+TYPE_TO_FN = {
+    "file_exists": check_file_exists,
+    "dir_exists": check_dir_exists,
+    "not_exists": check_not_exists,
+    "content_contains": check_content_contains,
+}
+
+
+def _build_args(spec: Dict) -> list:
+    args = [spec["path"]]
+    if "content" in spec:
+        args.append(spec["content"])
+    return args
+
+
+# ==================== VERIFICACIÓN PARA BENCHMARK ====================
+
+def verify_task(task: Dict, exit_code: int, output: str) -> Dict:
+    """
+    Verifica una tarea de benchmark usando su spec explícita.
+
+    Soporta: file_exists, dir_exists, not_exists, content_contains,
+    exit_code_zero, multi (lista de sub-checks).
+    """
+    v = task.get("verification", {})
+    v_type = v.get("type", "exit_code_zero")
+
+    if v_type == "exit_code_zero":
+        passed = exit_code == 0
+        return {
+            "verified": passed,
+            "confidence": 0.9 if passed else 0.1,
+            "checks": [{"type": "exit_code_zero", "passed": passed}],
+            "checks_total": 1,
+            "checks_passed": 1 if passed else 0,
+        }
+
+    if v_type == "multi":
+        checks_to_run = []
+        for sub in v.get("checks", []):
+            fn = TYPE_TO_FN.get(sub["type"])
+            if fn:
+                checks_to_run.append({"fn": fn, "args": _build_args(sub)})
+        return _run_checks(checks_to_run)
+
+    fn = TYPE_TO_FN.get(v_type)
+    if fn:
+        return _run_checks([{"fn": fn, "args": _build_args(v)}])
+
+    return {"verified": exit_code == 0, "confidence": 0.5, "checks": [], "checks_total": 0, "checks_passed": 0}
+
+
+# ==================== VERIFICACIÓN PARA CHATBOT (inferida) ====================
+
+def _normalize(text: str) -> str:
+    replacements = {"á": "a", "é": "e", "í": "i", "ó": "o", "ú": "u", "ü": "u", "ñ": "n"}
+    text = text.lower()
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    return text
+
+
+def infer_checks(user_input: str, command: str) -> list:
+    """Infiere verificaciones desde el texto del usuario (chatbot interactivo)."""
+    text = _normalize(user_input)
+    checks = []
+
+    # crear archivo con contenido
+    m = re.search(r"crea\w*\s+(?:un\s+)?archivo\s+([\w./\-*]+)\s+con\s+contenido\s+(.+)", text)
+    if m:
+        filename = m.group(1) if "." in m.group(1) else m.group(1) + ".txt"
+        checks.append({"fn": check_file_exists, "args": [filename]})
+        checks.append({"fn": check_content_contains, "args": [filename, m.group(2).strip()]})
+        return checks
+
+    # crear archivo
+    m = re.search(r"crea\w*\s+(?:un\s+)?archivo\s+([\w./\-*]+)", text)
+    if m:
+        filename = m.group(1) if "." in m.group(1) else m.group(1) + ".txt"
+        checks.append({"fn": check_file_exists, "args": [filename]})
+        return checks
+
+    # crear carpeta
+    m = re.search(r"crea\w*\s+(?:una?\s+)?(?:carpeta|directorio|dir)\s+([\w./\-]+)", text)
+    if m:
+        checks.append({"fn": check_dir_exists, "args": [m.group(1)]})
+        return checks
+
+    # borrar
+    m = re.search(r"(?:borra|elimina|remove)\w*\s+(?:el\s+|la\s+|un\s+|una\s+)?\s*([\w./\-*]+)", text)
+    if m:
+        checks.append({"fn": check_not_exists, "args": [m.group(1)]})
+        return checks
+
+    # mover
+    m = re.search(r"(?:mueve|mover|mv)\w*\s+([\w./\-*]+)\s+(?:a|hacia|en)\s+(?:la\s+(?:carpeta\s+)?)?([\w./\-]+)", text)
+    if m:
+        source, dest = m.group(1), m.group(2)
+        basename = os.path.basename(source)
+        dest_file = os.path.join(dest, basename) if not dest.endswith(basename) else dest
+        checks.append({"fn": check_not_exists, "args": [source]})
+        checks.append({"fn": check_file_exists, "args": [dest_file]})
+        return checks
+
+    # copiar
+    m = re.search(r"(?:copia|copiar|cp)\w*\s+([\w./\-*]+)\s+(?:a|hacia|en)\s+(?:la\s+(?:carpeta\s+)?)?([\w./\-]+)", text)
+    if m:
+        source, dest = m.group(1), m.group(2)
+        basename = os.path.basename(source)
+        dest_file = os.path.join(dest, basename) if not dest.endswith(basename) else dest
+        checks.append({"fn": check_file_exists, "args": [source]})
+        checks.append({"fn": check_file_exists, "args": [dest_file]})
+        return checks
+
+    return checks
+
+
+def verify(user_input: str, command: str) -> Dict:
+    """Verificación para el chatbot interactivo (infiere desde el texto)."""
+    return _run_checks(infer_checks(user_input, command))
