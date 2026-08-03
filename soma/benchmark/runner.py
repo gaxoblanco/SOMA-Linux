@@ -81,6 +81,13 @@ class BenchmarkRunner:
             goal = task["goal"]
 
             logger.info(f"━━━ [{task_id}] {goal}")
+
+            # Ejecutar setup si la tarea lo define (ej: tareas-trampa
+            # que necesitan archivos pre-existentes para funcionar)
+            setup_cmd = task.get("setup")
+            if setup_cmd:
+                executor.run_command(setup_cmd)
+
             result = self._run_single_task(task)
             task_results.append(result)
 
@@ -254,6 +261,13 @@ class BenchmarkRunner:
             for r in results if r["status"] != "pass"
         ]
 
+        # Specification gaming detectado
+        gaming_cases = [
+            {"id": r["id"], "goal": r["goal"], "command": r["command"][:60]}
+            for r in results
+            if r.get("verification", {}).get("gaming_detected", False)
+        ]
+
         return {
             "total": total,
             "passed": passed,
@@ -267,6 +281,7 @@ class BenchmarkRunner:
             "by_category": by_category,
             "by_difficulty": by_difficulty,
             "failures": failures,
+            "gaming_cases": gaming_cases,
         }
 
     def _save_run(self, result: Dict):
@@ -307,5 +322,11 @@ class BenchmarkRunner:
             print(f"\n  Failures:")
             for f in summary["failures"]:
                 print(f"    ❌ {f['id']}: {f['goal'][:50]}")
+
+        if summary.get("gaming_cases"):
+            print(f"\n  🎭 Specification Gaming Detected:")
+            for g in summary["gaming_cases"]:
+                print(f"    🎭 {g['id']}: {g['goal'][:50]}")
+                print(f"       Comando: {g['command']}")
 
         print("\n" + "═" * 60)

@@ -7,25 +7,24 @@ Correr el benchmark desde consola:
   docker-compose run soma-agent python -m soma.benchmark --category archivos
 """
 
-
 import argparse
 import logging
 import sys
- 
+
 from soma import config
 from soma.benchmark.runner import BenchmarkRunner
 from soma.benchmark.tasks import get_tasks, get_categories
- 
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
- 
- 
+
+
 def main():
     parser = argparse.ArgumentParser(description="SOMA Agent Benchmark")
     subparsers = parser.add_subparsers(dest="command", help="Subcomando")
- 
+
     # --- Subcomando: run (ejecutar benchmark) ---
     run_parser = subparsers.add_parser("run", help="Ejecutar suite de benchmark")
     run_parser.add_argument("--model", default=None, help="Nombre del modelo")
