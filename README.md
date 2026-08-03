@@ -1,257 +1,191 @@
-# SOMA Linux — Agentes LLM en Terminal Real
+---
+title: SOMA Agent
+emoji: 🤖
+colorFrom: green
+colorTo: blue
+sdk: docker
+app_port: 7860
+pinned: false
+---
 
-Harness para evaluar agentes LLM resolviendo tareas CLI en sandbox descartable.
+# 🤖 SOMA Agent
 
-**Estado:** Phase 0 - Initialization  
-**Versión:** 1.0 (pre-implementation)  
-**Timeline:** 18 días de desarrollo + validación
+**Agente autónomo que ejecuta comandos Linux en tiempo real a partir de instrucciones en lenguaje natural.**
+
+Escribís lo que querés hacer (crear archivos, carpetas, mover cosas, buscar texto, comprimir, comparar archivos, etc.), el agente genera el comando correspondiente con un LLM y lo ejecuta dentro de un workspace aislado. El resultado se interpreta y te responde en español, en lenguaje claro.
+
+> **No necesitás saber bash.** Solo describí lo que querés y SOMA lo resuelve.
 
 ---
 
-## ¿Qué es SOMA Linux?
-
-Evolución de SOMA ficción (simulación de Mars Mission) → SOMA Linux (tareas reales en terminal).
-
-**Flujo:**
-```
-Agente recibe tarea (lenguaje natural)
-    ↓
-Decide qué comando ejecutar (via LLM)
-    ↓
-Ejecuta en sandbox Docker aislado
-    ↓
-Verifica éxito con checks determinísticos
-    ↓
-Aprende de resultados (memoria episódica)
-    ↓
-Itera hasta resolver o agotar intentos
-```
-
----
-
-## Quick Start (cuando esté implementado)
-
-```bash
-# 1. Setup
-python -m pip install -r requirements.txt
-cp env.example .env
-# (Editar .env con tus credenciales LLM)
-
-# 2. Correr una tarea
-python -m soma_linux.cli run tasks/examples/task_001_hello_world.yaml
-
-# 3. Ver resultados
-cat logs/linux_task_001_*/summary.json
-
-# 4. Evals
-python -m soma_linux.evals compare logs/linux_task_suite_001_*
-```
-
----
-
-## Estructura del proyecto
+## 🎬 Cómo funciona
 
 ```
-soma-linux/
-├── core/
-│   ├── linux/
-│   │   ├── sandbox.py       ← Docker container aislado
-│   │   ├── executor.py      ← Ejecución segura de comandos
-│   │   ├── verifier.py      ← Checks determinísticos
-│   │   └── constants.py     ← BLOCKED_PATTERNS, timeouts
-│   ├── linux_agent.py       ← Agent specializado para CLI
-│   └── linux_simulation.py  ← Loop principal
-│
-├── tasks/
-│   └── examples/
-│       ├── task_001.yaml    ← Easy
-│       └── ...más tareas
-│
-├── tests/
-│   ├── unit/
-│   ├── integration/
-│   └── e2e/
-│
-├── logs/                    ← Resultados de runs
-├── docs/
-│   └── linux/
-│       ├── MITIGATIONS_TRACKING.md
-│       └── (documentación)
-│
-├── requirements.txt
-├── env.example
-└── README.md
+Vos escribís                    El agente genera            Se ejecuta y te responde
+─────────────────────────       ───────────────────         ──────────────────────────
+"crea un archivo hola.txt"  →   touch hola.txt          →   ✅ Listo, se creó el archivo
+"qué archivos tengo?"       →   ls /app/workspace       →   Tenés 3 archivos: ...
+"compará A con B"           →   diff A B                →   Los archivos difieren en...
+"comprimí la carpeta datos" →   tar czf datos.tar.gz..  →   ✅ Carpeta comprimida
 ```
 
----
-
-## Fases de implementación
-
-| Fase | Componente | Tiempo | Mitigations |
-|------|-----------|--------|-------------|
-| 0 | Setup + stubs | 1 día | — |
-| 1 | Sandbox | 3 días | A2, A3, A6, A9 |
-| 2 | Executor | 3 días | A1, A4, A5, A8 |
-| 3 | Verifier | 2 días | A6 (completo) |
-| 4 | LinuxAgent | 2 días | A7, A10 |
-| 5 | Simulation | 2 días | B2-B5 |
-| 6 | Evals | 2 días | B1-B5 |
-| 7 | Tasks | 2 días | — |
-| — | Validación | 1 día | — |
-| — | **TOTAL** | **18 días** | — |
+Cada acción se registra en un historial con timestamp, archivos afectados y resultado.
 
 ---
 
-## Mitigaciones documentadas
+## 🧰 Capacidades
 
-**10 bugs A-tier (Execution):**
-- A1-A10: Identificados y mitigados en código
+### Gestión de archivos
+- Crear, copiar, mover, renombrar y borrar archivos y carpetas
+- Ver contenido completo o parcial (head, tail)
+- Agregar contenido al final de un archivo (append)
+- Buscar archivos por nombre o contenido (find, grep)
 
-**5 bugs B-tier (Evaluation):**
-- B1-B5: Identificados y mitigados en evals
-
-Ver: `docs/linux/MITIGATIONS_TRACKING.md`
-
----
-
-## Evals incluidas (v1.0)
-
-1. **decision_quality** — Clasifica good/neutral/bad
-2. **failure_localization** — Dónde falló exactamente
-3. **execution_distribution** — Qué comandos usa el agente
-4. **attempt_efficiency** — Cuántos intentos para resolver
-5. **learning_curve** — ¿Mejora a lo largo del tiempo?
-
-(+3 más en Nivel 2)
-
----
-
-## Requisitos
+### Análisis
+- Comparar dos archivos (diff)
+- Contar líneas, palabras, archivos
+- Ordenar y filtrar contenido (sort, uniq)
+- Ver peso de archivos y carpetas
 
 ### Sistema
-- Python 3.11+
-- Docker 24+
-- Linux/macOS (Windows con WSL2)
-- 50GB espacio en disco (Docker images + logs)
-- GPU 24GB (para modelos locales, opcional)
+- Comprimir y descomprimir (tar, gzip)
+- Permisos (chmod)
+- Información del sistema (versión, espacio, memoria, uptime)
+- Estructura de árbol de directorios
 
-### LLM Provider
-Elige uno:
-- **Ollama** (local): `ollama pull qwen2.5:14b`
-- **OpenAI**: `OPENAI_API_KEY=sk-...`
-- **Anthropic**: `ANTHROPIC_API_KEY=sk-ant-...`
-- **HuggingFace**: `HF_API_TOKEN=hf_...`
+### Inteligencia
+- Interpreta instrucciones en español (no hace falta saber bash)
+- Si no especificás extensión al crear, usa `.txt` por defecto
+- Si no especificás extensión al buscar, encuentra el archivo automáticamente
+- Si no entiende el pedido, lo dice en vez de inventar un comando incorrecto
+- Responde en lenguaje natural interpretando el resultado real del comando
 
 ---
 
-## Development
+## 🏗️ Arquitectura
 
-### Setup local
-
-```bash
-# 1. Clone / setup
-git clone ...
-cd soma-linux
-git checkout -b linux-dev-exhaustive
-
-# 2. Install dependencies
-python -m pip install -r requirements.txt
-python -m pip install -e .
-
-# 3. Copy config
-cp env.example .env
-# (edit .env)
-
-# 4. Run tests
-pytest tests/ -xvs
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Streamlit UI (app.py)                  │
+│  ┌──────────────────────┐  ┌──────────────────────────┐  │
+│  │   📝 Prompt           │  │   📁 Explorador           │  │
+│  │   + Sugerencias       │  │   de archivos/carpetas   │  │
+│  └──────────┬───────────┘  └──────────────────────────┘  │
+│             │                                            │
+│  ┌──────────▼───────────────────────────────────────┐    │
+│  │  🤖 ImprovedAgent (simple_chatbot.py)              │    │
+│  │                                                    │    │
+│  │  1. call_llm(pedido) → comando bash               │    │
+│  │  2. subprocess.run(comando) → output              │    │
+│  │  3. call_llm(resultado) → respuesta en español    │    │
+│  │                                                    │    │
+│  │  + Historial con timestamp y archivos afectados   │    │
+│  │  + Tracking de filesystem (antes/después)         │    │
+│  │  + Undo (revertir última acción)                  │    │
+│  └──────────┬───────────────────────────────────────┘    │
+│             │                                            │
+│  ┌──────────▼───────────────────────────────────────┐    │
+│  │  🔗 LLM Provider (configurable)                    │    │
+│  │     • Ollama (local, con GPU) ← desarrollo        │    │
+│  │     • HuggingFace Inference API ← producción      │    │
+│  │     • Fallback automático entre ambos              │    │
+│  └──────────────────────────────────────────────────┘    │
+│                                                          │
+│  📋 Logs en tiempo real  ─────────────────────────────   │
+└─────────────────────────────────────────────────────────┘
 ```
 
-### TDD Workflow
+---
 
-1. Escribir test que falla (pytest.skip → test real)
-2. Ver que falla con mensaje claro
-3. Implementar mínimo para pasar
-4. Refactorizar si necesario
-5. Test pasa → git commit
+## 📊 Dashboard
 
-Referencia: `CHECKLIST_IMPLEMENTACION_DEFENSIVA.md`
+El dashboard tiene dos columnas y una fila de logs:
+
+| Columna izquierda | Columna derecha |
+|---|---|
+| Input de comando en lenguaje natural | Explorador de archivos y carpetas |
+| Botón de enviar | Navegación con botones (abrir carpeta, ver archivo) |
+| Sugerencias encadenadas (crear → carpeta → mover) | Vista de contenido con scroll vertical |
+
+**Fila inferior:** estado en vivo de la acción + feed de logs recientes con timestamp y archivos afectados.
 
 ---
 
-## Documentación
+## ⚙️ Configuración
 
-**Planning & Design:**
-- `INDICE_MAESTRO_DOCUMENTACION.md` — Mapa de todos los docs
-- `01_PRE_IMPLEMENTACION_EXHAUSTIVA.md` — Plan exhaustivo
-- `CHECKLIST_IMPLEMENTACION_DEFENSIVA.md` — Paso a paso
+### En Hugging Face Spaces (este deploy)
 
-**Technical:**
-- `SPECS_MODULOS_SOMA_LINUX.md` — Especificaciones de módulos
-- `RESUMEN_VISUAL_ARQUITECTURA.md` — Diagramas
+Las variables se configuran como **Secrets** en Settings:
 
-**Tracking:**
-- `docs/linux/MITIGATIONS_TRACKING.md` — Vivo durante desarrollo
+| Secret | Valor | Descripción |
+|---|---|---|
+| `LLM_PROVIDER` | `huggingface` | Fuerza HF, sin intentar Ollama |
+| `HF_API_TOKEN` | `hf_xxx...` | Token de HuggingFace |
+| `HF_MODEL` | `Qwen/Qwen2.5-7B-Instruct` | Modelo (sin licencia gated) |
 
----
+### En desarrollo local (con GPU)
 
-## Research base
+```bash
+# Terminal 1: Ollama con tu GPU
+ollama serve
 
-Basado en:
-- **τ-bench** (He et al., 2024) — Evaluación determinística
-- **SWE-bench** (Jimenez et al., 2024) — Sandbox limpio, checks reales
-- **AgentBench** (Liu et al., 2023) — Tareas multi-step
-- **Generative Agents** (Park et al., 2023) — Reflexión periódica
-- **Voyager** (Wang et al., 2024) — Skill distillation
+# Terminal 2: App en Docker
+docker-compose up
+```
 
-+ 5 hallazgos de SOMA ficción (FINDINGS.md)
-
----
-
-## Roadmap
-
-### v1.0 (Rama 1 Nivel 1 oficial)
-- ✅ Single-agent, single-task
-- ✅ Sandbox descartable
-- ✅ Evals determinísticas
-- ✅ 10 tareas de prueba
-
-### v1.1 (Robustness)
-- Interview Action integrada
-- Logging exhaustivo
-- Recovery de fallos transientes
-
-### v2.0 (Rama 1 Nivel 2)
-- Suite de 25+ tareas
-- Reflexión periódica
-- Skill distillation
-- Multi-agente collaboration
-
-### v3.0 (Rama 1 Nivel 3)
-- Arquitectura intercambiable
-- Diferentes estrategias de razonamiento
-- LLM-as-judge (experimental)
+Variables en `.env`:
+```
+LLM_PROVIDER=auto
+LLM_MODEL=qwen2.5:7b
+LLM_BASE_URL=http://host.docker.internal:11434
+```
 
 ---
 
-## Status
+## 🛡️ Seguridad
 
-**Fase actual:** 0 (Setup)  
-**Completitud:** Stubs + planning  
-**Próximo:** Fase 1 (Sandbox)
-
----
-
-## Licence
-
-(Por definir)
+- Todo se ejecuta dentro de `/app/workspace/` — sandbox aislado
+- Sin acceso a internet desde el sandbox
+- Sin acceso a la máquina host
+- Sin instalación de paquetes
+- Historial completo de cada acción ejecutada
+- Si el agente no entiende un pedido, responde que no puede en vez de inventar
 
 ---
 
-## Contact
+## 🔧 Stack técnico
 
-(Por definir)
+| Componente | Tecnología |
+|---|---|
+| Backend | Python 3.11 |
+| Frontend | Streamlit |
+| LLM (local) | Ollama + Qwen2.5-7B |
+| LLM (producción) | HuggingFace Inference API |
+| Container | Docker |
+| Código | ~1170 líneas (770 agente + 400 UI) |
 
 ---
 
-**Última actualización:** Julio 2026  
-**Autor(es):** (tú + plan exhaustivo)
+## 📁 Estructura del proyecto
+
+```
+soma-agent/
+├── Dockerfile            # Build del container
+├── requirements.txt      # Dependencias Python
+├── simple_chatbot.py     # Agente: LLM + ejecución + historial + undo
+├── app.py                # Dashboard Streamlit (2 columnas + logs)
+├── config.toml           # Config de Streamlit (tema, puerto, headless)
+└── README.md             # Este archivo
+```
+
+---
+
+## 📝 Origen
+
+SOMA Agent es la interfaz interactiva de **SOMA Linux**, un framework de 7 capas para evaluar agentes LLM resolviendo tareas CLI en sandbox descartable (96 tests, 22 mitigaciones, 2130+ líneas de código). Esta versión simplifica el framework completo en un chatbot usable, manteniendo el aislamiento y el tracking de acciones.
+
+---
+
+<p align="center">
+  🤖 SOMA Agent v1.0 — Creado con Streamlit + Ollama/HuggingFace
+</p>
