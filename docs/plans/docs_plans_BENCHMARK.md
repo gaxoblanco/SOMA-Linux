@@ -275,13 +275,3 @@ Fase 4: dashboard tab (visualización)             ~3h
                                                   ~9h total
 ```
 
-## Decisiones pendientes (para confirmar)
-
-1. ¿Los 3 modelos serían qwen2.5:7b + mistral:7b + uno vía API?
-   (necesitás tener los 3 descargados en Ollama, o API key para el tercero)
-
-2. ¿10 runs por modelo, o empezamos con 3 y escalamos?
-
-3. ¿Las tareas de consulta (T21-T25) se verifican por exit_code
-   o necesitan verificación especial? (ej: T23 "busca leche" —
-   ¿cómo verificamos que el grep encontró algo?)
