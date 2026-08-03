@@ -3,10 +3,16 @@ FROM python:3.11-slim
 WORKDIR /app
 
 # System dependencies
+# Agrega 'ip' y 'ss' (T28/T30 de la suite de red fallaban
+# con "command not found" porque python:3.11-slim no los trae por
+# default).
 RUN apt-get update && apt-get install -y \
     build-essential \
     curl \
     git \
+    iproute2 \
+    net-tools \
+    dnsutils \
     && rm -rf /var/lib/apt/lists/*
 
 # Python dependencies
