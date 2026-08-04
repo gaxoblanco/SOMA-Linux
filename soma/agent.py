@@ -7,6 +7,7 @@ módulo correspondiente.
 """
 
 import os
+import re
 import logging
 from datetime import datetime
 from typing import Tuple
@@ -19,6 +20,12 @@ from soma import verifier
 from soma import undo as undo_module
 from soma import validators
 from soma import stats
+from soma.memory import buffer as memory_buffer
+from soma.memory import consolidate as memory_consolidate
+from soma.memory import store as memory_store
+from soma.memory import recall as memory_recall
+from soma.memory import inject as memory_inject
+from soma.memory import content as memory_content
 
 logger = logging.getLogger(__name__)
 
@@ -28,9 +35,22 @@ class ImprovedAgent:
 
     def __init__(self):
         self.historial = []
-        self.backups = {}
         self.workspace = config.WORKSPACE
         self._last_known_state = {}  # Para diffs entre comandos
+
+        # Identificador de sesión para el buffer de memoria (Capa 1).
+        # Una sesión = una vida del proceso; se cierra si el proceso
+        # muere sin consolidar, el buffer sobrevive en disco para la
+        # próxima consolidación (no se pierde, solo queda pendiente).
+        self.session_id = datetime.now().strftime("session_%Y%m%d_%H%M%S")
+
+        # Última actividad de memoria — se pisa en cada execute_command,
+        # existe para que la UI (app.py) pueda mostrar en vivo qué
+        # recordó/aprendió el agente sin tener que leer disco por turno.
+        self.last_recall_results = {}
+        self.last_injected = False
+        self.last_skill_distilled = None
+        self.last_consolidated_episode = None
 
         os.makedirs(self.workspace, exist_ok=True)
         config.log_config()
@@ -54,7 +74,6 @@ class ImprovedAgent:
         # Detectar pedidos de deshacer en lenguaje natural.
         # Usamos regex con \b (word boundary) para evitar falsos positivos
         # como "mundo" matcheando "undo" o "recuperación" matcheando "recupera".
-        import re
         undo_patterns = [
             r"\bdeshacer\b", r"\bdeshace\b", r"\bdeshacé\b",
             r"\bundo\b",
@@ -73,7 +92,61 @@ class ImprovedAgent:
 
         max_attempts = config.MAX_RETRIES
         previous_attempts = []
-        prompt_for_llm = user_input
+
+        # ==================== MEMORIA: recall antes de generar ====================
+        # Solo en el primer intento — si falla la verificación y hay
+        # reintentos, build_retry_prompt() toma la posta con el user_input
+        # original (no se re-consulta memoria en el retry loop: sería una
+        # segunda variable a medir y no corresponde a R2-N1, ver DESIGN.md).
+        recall_results = memory_recall.search(user_input)
+        if memory_recall.has_results(recall_results):
+            prompt_for_llm = memory_inject.build_context(user_input, recall_results)
+        else:
+            prompt_for_llm = user_input
+
+        # ==================== CONTEXTO INMEDIATO (memoria de corto plazo) ====================
+        # Distinto de recall/inject (que busca en memoria consolidada
+        # de sesiones pasadas): esto es SOLO el turno anterior de esta
+        # misma sesión, sin pasar por recall.search(). Es lo que le
+        # falta al LLM para resolver pronombres ("borralo", "eso").
+        #
+        # Encontrado en producción: "borralo, ya no lo necesito"
+        # (referido a un archivo puntual) generó "rm -r WORKSPACE/*"
+        # dos veces en corridas reales — sin ninguna pista de a qué
+        # archivo se refería "lo", el modelo optó por un wildcard que
+        # "seguro" cubre lo que sea.
+        #
+        # SOLO se inyecta si el pedido tiene pinta de referirse a algo
+        # anterior (pronombre) — inyectarlo SIEMPRE metía contexto
+        # irrelevante en pedidos simples sin pronombre (ej. "lista los
+        # archivos de blog"), y una corrida real mostró justo ese
+        # pedido fallando con CANNOT_DO_THIS después de agregar esto
+        # sin acotar. Ojo con "los"/"las" sueltos: en español son
+        # artículo casi siempre ("los archivos"), no pronombre — un
+        # primer intento de regex los incluía como disparador y
+        # metía contexto irrelevante en cualquier pedido con un
+        # plural. Acá solo dispara con demostrativos inequívocos
+        # (eso/esto/ese/esa) o verbo+pronombre pegado (borralo,
+        # eliminala) — construcción que en español nunca es artículo.
+        pronombre_referencial = re.search(
+            r"\b(?:borr|elimin|sac|quit|edit|modific|copi|mov|renombr)\w*(?:lo|la)\b"
+            r"|\b(?:esto|eso|aquello|ese|esa|esos|esas)\b",
+            user_input.lower(),
+        )
+        if pronombre_referencial and self.historial:
+            ultimo = self.historial[-1]
+            tocados = ultimo.get("files_created", []) + ultimo.get("files_modified", [])
+            if tocados:
+                nombres = ", ".join(os.path.basename(p) for p in tocados)
+                prompt_for_llm = f"(El comando anterior tocó: {nombres}.) {prompt_for_llm}"
+
+        # Se resetean acá (no al final) para que si algo de abajo
+        # lanza una excepción, la UI no muestre memoria de un turno
+        # anterior como si fuera de este.
+        self.last_recall_results = recall_results
+        self.last_injected = memory_recall.has_results(recall_results)
+        self.last_skill_distilled = None
+        self.last_consolidated_episode = None
 
         # Variables que sobreviven al loop (resultado final)
         command = ""
@@ -81,10 +154,11 @@ class ImprovedAgent:
         exit_code = 1
         verification = {"verified": False, "confidence": 0}
 
-        # Guardar backup ANTES de ejecutar (para que undo pueda
-        # restaurar archivos borrados o modificados)
-        pre_state = filesystem.get_state()
-        undo_module.save_backup(len(self.historial) + 1, pre_state)
+        # NOTA: ya no hay backup preventivo del workspace acá. Antes
+        # (undo.py viejo) se copiaba TODO antes de cada comando, sin
+        # importar si iba a tocar algo. Ahora content.py graba cada
+        # versión en el momento en que el diff la detecta, más abajo
+        # — undo.py consulta esa cadena en vez de una copia aparte.
 
         for attempt in range(1, max_attempts + 1):
 
@@ -160,10 +234,45 @@ class ImprovedAgent:
         files_modified = filesystem.diff_modified(before_state, after_state)
         files_deleted = filesystem.diff_deleted(before_state, after_state)
 
+        # ==================== CONTENIDO (soma/memory/content.py) ====================
+        # Plomería que content.py necesita: leer los bytes reales de
+        # cada archivo tocado (no solo el path) y alimentar la cadena
+        # de versiones. Se filtra por type=="file" usando
+        # before_state/after_state (ya calculados arriba, sin volver
+        # a golpear el filesystem) — content.py no trackea
+        # directorios, no tienen contenido que guardar.
+        #
+        # IMPORTANTE: se reutiliza el mismo timestamp para la entry del
+        # historial y para los eventos de content.py (no dos llamadas
+        # separadas a datetime.now()) — undo.py lo necesita para poder
+        # identificar sin ambigüedad "el evento que ESTE comando
+        # generó" y revertir exactamente ese, no otro.
+        _event_ts = datetime.now().isoformat()
+
+        for path in files_created + files_modified:
+            if after_state.get(path, {}).get("type") != "file":
+                continue
+            try:
+                with open(path, "rb") as f:
+                    file_bytes = f.read()
+            except Exception as e:
+                logger.warning(f"No se pudo leer {path} para content.py: {e}")
+                continue
+            event_type = "created" if path in files_created else "modified"
+            memory_content.record_event(path, file_bytes, event_type, _event_ts)
+
+        for path in files_deleted:
+            if before_state.get(path, {}).get("type") != "file":
+                continue
+            memory_content.record_event(path, None, "deleted", _event_ts)
+
         # Registrar en historial
         attempts_used = len(previous_attempts) + (1 if verification["verified"] else 0)
         entry = {
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": _event_ts,
+            "user_input": user_input,  # pedido original — sin esto, recall.search_episodes()
+                                        # (grep sobre el episodio crudo) solo matchea contra el
+                                        # comando bash, nunca contra las palabras del usuario
             "command": command,
             "result": "✅" if exit_code == 0 and verification["verified"] else "❌",
             "exit_code": exit_code,
@@ -177,11 +286,21 @@ class ImprovedAgent:
         }
 
         self.historial.append(entry)
-        self.backups[len(self.historial)] = {
-            "before": before_state,
-            "after": after_state,
-            "entry": entry
-        }
+
+        # ==================== MEMORIA (Capas 1-2) ====================
+        # Se apendea SIEMPRE (éxito o fallo) — es consolidate.py quien
+        # decide después qué de esto vale la pena persistir. Ver
+        # soma/memory/DESIGN.md.
+        memory_buffer.append_entry(self.session_id, entry)
+        self.last_consolidated_episode = memory_consolidate.maybe_consolidate(self.session_id)
+
+        # Destilación de skills: regla determinista evaluada por turno,
+        # independiente de si el comando sobrevive la consolidación
+        # (una consulta que costó reintentos no deja episodio, pero sí
+        # puede dejar skill).
+        skill_candidate = memory_store.maybe_distill_skill(entry)
+        if skill_candidate:
+            self.last_skill_distilled = self._distill_skill(user_input, skill_candidate)
 
         # Interpretar resultado en lenguaje natural
         respuesta = llm.explain_result(user_input, command, exit_code, output)
@@ -190,12 +309,59 @@ class ImprovedAgent:
         if attempt > 1:
             respuesta += f" (resuelto en {attempt} intentos)"
 
+        # Se guarda en la entry (no solo se devuelve) — el dashboard
+        # necesita poder reconstruir la conversación completa a partir
+        # de self.historial al recargar la página, no solo mostrar la
+        # respuesta del último turno.
+        entry["respuesta"] = respuesta
+
         return respuesta, exit_code, output
+
+    # ==================== MEMORIA ====================
+
+    def _distill_skill(self, user_input: str, candidate: dict) -> str:
+        """
+        Convierte una candidata detectada por memory_store.maybe_distill_skill
+        en un script guardado. El nombre es un slug del pedido original
+        del usuario (no del comando bash) porque es lo que recall.py va
+        a matchear contra pedidos futuros similares.
+
+        Si ya existe una skill con ese slug, se pisa — mismo tipo de
+        pedido, comando más reciente (no versiona, R2-N1 no lo requiere).
+
+        Returns:
+            El slug (nombre) de la skill guardada.
+        """
+        slug = re.sub(r"[^a-z0-9]+", "_", user_input.lower()).strip("_")[:40]
+        if not slug:
+            slug = "skill_sin_nombre"
+
+        script_content = f"#!/bin/bash\n{candidate['source_command']}\n"
+
+        memory_store.save_skill(
+            name=slug,
+            script_content=script_content,
+            description=user_input,
+            source_command=candidate["source_command"],
+            distilled_from=candidate.get("distilled_from", ""),
+        )
+        logger.info(f"🧠 Skill destilada de {user_input!r} → {slug}")
+        return slug
 
     # ==================== DELEGACIONES ====================
 
     def undo_last(self) -> str:
-        return undo_module.undo_last(self.historial, self.backups)
+        # Si el comando deshecho todavía está en el buffer sin
+        # consolidar, no debe dejar rastro en memoria — misma regla de
+        # "efímero → se descarta" de la Capa 2, aplicada de inmediato.
+        # Limitación conocida (ver DESIGN.md): si ya se consolidó, esto
+        # no alcanza a limpiar el episodio ya guardado.
+        memory_buffer.invalidate_last(self.session_id)
+        self.last_recall_results = {}
+        self.last_injected = False
+        self.last_skill_distilled = None
+        self.last_consolidated_episode = None
+        return undo_module.undo_last(self.historial)
 
     def validate_json(self, path: str):
         return validators.validate_json(path)
