@@ -51,10 +51,10 @@ STEPS = [
     "crea un archivo segundo-post.md dentro de blog/posts con el texto Segundo post",
     "crea un archivo logo.txt dentro de blog/imagenes con el texto placeholder logo",
     "crea un archivo tercer-post.md dentro de blog/posts con el texto Tercero",
-    "crea la estructura completa de un proyecto de documentacion, con subcarpetas guias, api y ejemplos",
+    "crea una carpeta llamada docs, con subcarpetas guias, api y ejemplos adentro",
     "lista los archivos de blog",
     "lista los archivos de docs",
-    "necesito armar la estructura de otro proyecto de documentacion",
+    "necesito armar otra carpeta como docs, con subcarpetas guias, api y ejemplos",
 ]
 
 
@@ -72,11 +72,18 @@ def run():
     step_results = []  # guarda diffs reales por paso, para las validaciones dinámicas
 
     for step_num, user_input in enumerate(STEPS, 1):
+        n_historial_antes = len(agent.historial)
         t0 = time.time()
         resp, exit_code, output = agent.execute_command(user_input)
         elapsed = time.time() - t0
 
-        entry = agent.historial[-1] if agent.historial else {}
+        # CANNOT_DO_THIS (o cualquier respuesta temprana) no apendea
+        # nada a self.historial — si no creció, esta entry NO es de
+        # este paso, es la del paso anterior. Sin este chequeo, el
+        # reporte muestra el comando de OTRO turno como si fuera de
+        # éste (encontrado corriendo esto mismo en producción).
+        hubo_entry_nueva = len(agent.historial) > n_historial_antes
+        entry = agent.historial[-1] if hubo_entry_nueva else {}
         step_results.append(entry)
 
         estado = "✅" if exit_code == 0 else ("🤔 CANNOT_DO_THIS" if "CANNOT_DO_THIS" in resp or entry.get("command", "").startswith("ERROR") else "❌")
@@ -84,7 +91,10 @@ def run():
         marca = f"🔁x{attempts}" if attempts > 1 else "   "
 
         print(f"{step_num:2}. {estado} {marca} [{elapsed:5.1f}s] {user_input[:50]:50}")
-        print(f"       → {entry.get('command', '(sin comando)')[:80]}")
+        if hubo_entry_nueva:
+            print(f"       → {entry.get('command', '(sin comando)')[:80]}")
+        else:
+            print(f"       → (el agente no ejecutó nada este turno — CANNOT_DO_THIS o similar)")
         if entry.get("files_created"):
             print(f"       ✨ creó: {[os.path.basename(p) for p in entry['files_created']]}")
         if entry.get("files_deleted"):
