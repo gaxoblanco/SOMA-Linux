@@ -28,6 +28,9 @@ def get_state() -> Dict:
     state = {}
     try:
         for root, dirs, files in os.walk(config.WORKSPACE):
+            # Excluir el directorio interno de backups de undo.py — no queremos trackearlo.
+            dirs[:] = [d for d in dirs if d != ".soma_backups"]
+
             for d in dirs:
                 path = os.path.join(root, d)
                 state[path] = {"type": "dir"}
