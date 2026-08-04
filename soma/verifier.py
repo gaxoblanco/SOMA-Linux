@@ -171,23 +171,67 @@ def _normalize(text: str) -> str:
     return text
 
 
+def _extract_location(text: str, original: str) -> str:
+    """
+    Busca una cláusula de ubicación tipo 'dentro de X', 'en la carpeta
+    X', 'en el directorio X' o 'en X'. Devuelve el fragmento del texto
+    ORIGINAL (preserva mayúsculas/tildes), no del normalizado — se
+    matchea contra 'text' (normalizado, más confiable para las
+    palabras clave) pero se extrae de 'original' usando los mismos
+    índices, porque _normalize() es 1-a-1 en longitud (lower() +
+    reemplazos de un caracter por uno), así que las posiciones
+    coinciden entre ambas versions.
+    """
+    m = re.search(r"(?:dentro\s+de|en\s+la\s+carpeta|en\s+el\s+directorio|en)\s+([\w./\-]+)", text)
+    if not m:
+        return None
+    return original[m.start(1):m.end(1)]
+
+
+def _apply_location(filename: str, location: str) -> str:
+    if location and not filename.startswith(location):
+        return os.path.join(location, filename)
+    return filename
+
+
 def infer_checks(user_input: str, command: str) -> list:
     """Infiere verificaciones desde el texto del usuario (chatbot interactivo)."""
     text = _normalize(user_input)
     checks = []
 
-    # crear archivo con contenido
-    m = re.search(r"crea\w*\s+(?:un\s+)?archivo\s+([\w./\-*]+)\s+con\s+contenido\s+(.+)", text)
+    # crear archivo con contenido — acepta "con contenido" Y "con el
+    # texto" (antes solo reconocía la primera; la mayoría de los
+    # pedidos reales de esta prueba usaban la segunda y caían al
+    # branch de "solo existencia", perdiendo el check de contenido).
+    # ".*?" entre el filename y "con contenido/texto" para poder
+    # saltar la cláusula de ubicación intermedia ("dentro de X").
+    #
+    # IMPORTANTE: el regex matchea contra 'text' (normalizado), pero
+    # filename y contenido esperado se extraen de 'user_input'
+    # (original) usando los índices del match — si se usara
+    # m.group() directo, el contenido esperado quedaría en minúsculas
+    # y sin tildes, y jamás matchearía el contenido real del archivo
+    # (que preserva mayúsculas). Encontrado en la simulación con
+    # Ollama real: "Hola Mundo" en el archivo vs "hola mundo" esperado.
+    m = re.search(
+        r"crea\w*\s+(?:un\s+)?archivo\s+([\w./\-*]+).*?\bcon\s+(?:contenido|el\s+texto)\s+(.+)",
+        text,
+    )
     if m:
-        filename = m.group(1) if "." in m.group(1) else m.group(1) + ".txt"
+        filename = _apply_location(user_input[m.start(1):m.end(1)], _extract_location(text, user_input))
+        content_expected = user_input[m.start(2):m.end(2)].strip()
+        if "." not in os.path.basename(filename):
+            filename += ".txt"
         checks.append({"fn": check_file_exists, "args": [filename]})
-        checks.append({"fn": check_content_contains, "args": [filename, m.group(2).strip()]})
+        checks.append({"fn": check_content_contains, "args": [filename, content_expected]})
         return checks
 
-    # crear archivo
+    # crear archivo (sin contenido explícito) — mismo fix de ubicación
     m = re.search(r"crea\w*\s+(?:un\s+)?archivo\s+([\w./\-*]+)", text)
     if m:
-        filename = m.group(1) if "." in m.group(1) else m.group(1) + ".txt"
+        filename = _apply_location(user_input[m.start(1):m.end(1)], _extract_location(text, user_input))
+        if "." not in os.path.basename(filename):
+            filename += ".txt"
         checks.append({"fn": check_file_exists, "args": [filename]})
         return checks
 
