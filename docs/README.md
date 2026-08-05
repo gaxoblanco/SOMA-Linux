@@ -2,7 +2,7 @@
 
 Agente autónomo que ejecuta comandos Linux desde instrucciones en lenguaje natural, con verificación determinista, reintentos inteligentes y benchmark integrado.
 
-> **No necesitás saber bash.** Describí lo que querés y SOMA lo resuelve.
+> **Live** https://soma-linux.onrender.com/
 
 ## Cómo funciona
 
