@@ -54,6 +54,7 @@ class ImprovedAgent:
         self.last_skill_distilled = None
         self.last_consolidated_episode = None
         self.last_facts_extracted = []
+        self.last_reportes_detectados = []
 
         os.makedirs(self.workspace, exist_ok=True)
         config.log_config()
@@ -95,6 +96,26 @@ class ImprovedAgent:
 
         max_attempts = config.MAX_RETRIES
         previous_attempts = []
+
+        # ==================== REPORTES DE INCONSISTENCIA (chequeo temprano) ====================
+        # Se chequea ACÁ, ANTES de que corra nada más — es crítico que
+        # sea temprano: el mecanismo de diffs de este turno (antes/
+        # después del comando, más abajo) recalcula antes_state/
+        # after_state comparando el filesystem COMPLETO, y si una
+        # edición externa pasó entre el turno anterior y este, ese
+        # diff la "legitima" silenciosamente como si fuera parte del
+        # comando de ESTE turno — actualizando el hash de content.py
+        # a la nueva realidad antes de que cualquier chequeo tardío
+        # llegue a comparar. Bug real encontrado testeando: un chequeo
+        # después del comando nunca encontraba nada, aunque hubiera
+        # una edición externa real entre medio.
+        #
+        # Solo mira "mencionado en el pedido" acá (el comando todavía
+        # no existe) — es la heurística que de verdad importa: si el
+        # usuario está por trabajar con un archivo, es porque lo
+        # nombra en el pedido. Ver DESIGN.md, "Reportes de
+        # inconsistencia".
+        self.last_reportes_detectados = self._check_reportes_mencionados(user_input)
 
         # ==================== MEMORIA: recall antes de generar ====================
         # Solo en el primer intento — si falla la verificación y hay
@@ -277,6 +298,18 @@ class ImprovedAgent:
                     memory_store.save_fact(candidato["category"], candidato["key"], candidato["value"])
                     self.last_facts_extracted.append(candidato)
 
+                if self.last_reportes_detectados:
+                    avisos = "; ".join(
+                        f"`{os.path.basename(r['path'])}` ({r['tipo'].replace('_', ' ')})"
+                        for r in self.last_reportes_detectados
+                    )
+                    respuesta_no_entendido += (
+                        f"\n\n⚠️ De paso, encontré una inconsistencia entre lo que la "
+                        f"memoria recuerda y el estado real del archivo: {avisos}. "
+                        f"{self.last_reportes_detectados[0]['detalle']}"
+                    )
+                    entry["respuesta"] = respuesta_no_entendido
+
                 return respuesta_no_entendido, 1, ""
 
             if not command.strip():
@@ -442,6 +475,23 @@ class ImprovedAgent:
         if attempt > 1:
             respuesta += f" (resuelto en {attempt} intentos)"
 
+        # ==================== REPORTES DE INCONSISTENCIA ====================
+        # Ya se calculó al principio de execute_command (ver comentario
+        # ahí) — acá solo se usa para sumarlo a la respuesta, no se
+        # recalcula (recalcularlo acá, después de que el comando ya
+        # corrió, sería tarde: el diff de este turno ya podría haber
+        # legitimado una edición externa como si fuera de este comando).
+        if self.last_reportes_detectados:
+            avisos = "; ".join(
+                f"`{os.path.basename(r['path'])}` ({r['tipo'].replace('_', ' ')})"
+                for r in self.last_reportes_detectados
+            )
+            respuesta += (
+                f"\n\n⚠️ Ojo — encontré una inconsistencia entre lo que la memoria "
+                f"recuerda y el estado real del archivo: {avisos}. "
+                f"{self.last_reportes_detectados[0]['detalle']} ¿Querés que lo revise o seguimos igual?"
+            )
+
         # Se guarda en la entry (no solo se devuelve) — el dashboard
         # necesita poder reconstruir la conversación completa a partir
         # de self.historial al recargar la página, no solo mostrar la
@@ -451,6 +501,46 @@ class ImprovedAgent:
         return respuesta, exit_code, output
 
     # ==================== MEMORIA ====================
+
+    def _check_reportes_mencionados(self, user_input: str) -> list:
+        """
+        Chequea EN VIVO (llama a reportes.check_path(), no lee
+        reportes viejos guardados) los paths trackeados por content.py
+        cuyo nombre de archivo aparece mencionado en el PEDIDO — se
+        llama al principio de execute_command, antes de que el
+        comando exista siquiera.
+
+        Por qué tiene que ser tan temprano: el mecanismo de diffs de
+        cada turno (antes/después, comparando el filesystem completo)
+        legitima silenciosamente cualquier edición externa que haya
+        pasado desde el turno anterior, actualizando el hash de
+        content.py a la nueva realidad — si el chequeo corriera
+        después del comando, siempre encontraría todo "consistente"
+        aunque hubiera habido una edición externa real entre medio.
+        Bug real, encontrado testeando esto.
+
+        Heurística, no perfecta: el costo de un falso positivo (avisar
+        de una inconsistencia que en realidad no le importa al pedido)
+        es bajo — un aviso de más, no una acción rota.
+
+        Args:
+            user_input: pedido del usuario, tal cual
+
+        Returns:
+            Lista de reportes encontrados, cada uno con "path" + los
+            campos de reportes.save_reporte(). Vacía si todo consistente.
+        """
+        from soma.memory import reports as memory_reportes
+        from soma.memory import content as memory_content
+
+        texto = user_input.lower()
+        relevantes = []
+        for path in memory_content.list_tracked_paths():
+            if os.path.basename(path).lower() in texto:
+                reporte = memory_reportes.check_path(path)
+                if reporte:
+                    relevantes.append({"path": path, **reporte})
+        return relevantes
 
     def _build_recall_query(self, user_input: str, n: int) -> str:
         """
