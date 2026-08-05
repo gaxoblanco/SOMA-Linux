@@ -160,17 +160,36 @@ def gc_content(grace_seconds: int = None, grace_commands: int = None) -> Dict:
     }
 
 
+# ==================== TAREA 5: INTEGRIDAD MEMORIA vs. FILESYSTEM (determinista, implementada) ====================
+
+def check_integridad_archivos() -> Dict:
+    """
+    Barrido completo: compara lo que content.py cree sobre cada path
+    trackeado contra el estado real del filesystem, y guarda/resuelve
+    reportes de inconsistencia (ver soma/memory/reportes.py).
+
+    Wrapper delgado — la lógica real vive en reportes.check_all_tracked(),
+    compartida con el chequeo en vivo de agent.py (mismo chequeo,
+    distinta frecuencia de uso, ver DESIGN.md).
+    """
+    from soma.memory import reports
+    return reports.check_all_tracked()
+
+
 # ==================== PUNTO DE ENTRADA ====================
 
 def run_maintenance() -> Dict:
     """
     Punto de entrada que un scheduler (cron, o un chequeo de
     'pasó >1 día desde el último run' al arrancar la app) llamaría
-    una vez por día. Corre lo que ya está implementado (GC) y deja
-    constancia de lo que todavía falta, en vez de fallar entero por
-    las tareas en stub.
+    una vez por día. Corre lo que ya está implementado (GC + chequeo
+    de integridad) y deja constancia de lo que todavía falta, en vez
+    de fallar entero por las tareas en stub.
     """
-    results: Dict = {"content_gc": gc_content()}
+    results: Dict = {
+        "content_gc": gc_content(),
+        "integridad_archivos": check_integridad_archivos(),
+    }
 
     for name, fn in [
         ("skills_redundantes", find_redundant_skills),
