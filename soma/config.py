@@ -37,6 +37,13 @@ MAX_OUTPUT_LENGTH = int(os.getenv("MAX_OUTPUT_LENGTH", "300"))
 # Cada reintento = 1 llamada al LLM + 1 ejecución (~5-10s con 7B local).
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 
+# Ventana deslizante de contexto conversacional (ver soma/memory/
+# DESIGN.md, sección "Memoria conversacional"). Cuántos turnos previos
+# (self.historial) se le muestran al LLM como mini-transcripción,
+# cuando el pedido actual lo amerita (pronombre o escritura, no
+# consulta pura — mismo gate que ya existía).
+CONTEXT_WINDOW_TURNS = int(os.getenv("CONTEXT_WINDOW_TURNS", "3"))
+
 
 def log_config():
     """Loguea la configuración activa al inicio."""

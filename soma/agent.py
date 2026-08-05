@@ -37,6 +37,7 @@ class ImprovedAgent:
         self.historial = []
         self.workspace = config.WORKSPACE
         self._last_known_state = {}  # Para diffs entre comandos
+        self.carpeta_activa = None  # última carpeta de primer nivel creada — ver DESIGN.md
 
         # Identificador de sesión para el buffer de memoria (Capa 1).
         # Una sesión = una vida del proceso; se cierra si el proceso
@@ -49,8 +50,10 @@ class ImprovedAgent:
         # recordó/aprendió el agente sin tener que leer disco por turno.
         self.last_recall_results = {}
         self.last_injected = False
+        self.last_window_injected = False
         self.last_skill_distilled = None
         self.last_consolidated_episode = None
+        self.last_facts_extracted = []
 
         os.makedirs(self.workspace, exist_ok=True)
         config.log_config()
@@ -98,55 +101,109 @@ class ImprovedAgent:
         # reintentos, build_retry_prompt() toma la posta con el user_input
         # original (no se re-consulta memoria en el retry loop: sería una
         # segunda variable a medir y no corresponde a R2-N1, ver DESIGN.md).
-        recall_results = memory_recall.search(user_input)
-        if memory_recall.has_results(recall_results):
-            prompt_for_llm = memory_inject.build_context(user_input, recall_results)
-        else:
-            prompt_for_llm = user_input
+        #
+        # La QUERY de búsqueda combina el pedido actual con la ventana
+        # de turnos recientes (no solo el pedido solo) — si el pedido
+        # es corto/ambiguo ("agregale un poco más"), las palabras de
+        # los turnos previos (ej. "landing_svg") ayudan a que
+        # recall.search() encuentre memoria relevante que el pedido
+        # solo no alcanzaría a matchear. Sin gate (a diferencia de la
+        # ventana de abajo): ampliar la búsqueda no arriesga confundir
+        # al modelo — el resultado pasa por inject.py, que ya lo
+        # formatea con un rótulo claro separado del pedido real.
+        recall_query = self._build_recall_query(user_input, config.CONTEXT_WINDOW_TURNS)
+        recall_results = memory_recall.search(recall_query)
 
-        # ==================== CONTEXTO INMEDIATO (memoria de corto plazo) ====================
-        # Distinto de recall/inject (que busca en memoria consolidada
-        # de sesiones pasadas): esto es SOLO el turno anterior de esta
-        # misma sesión, sin pasar por recall.search(). Es lo que le
-        # falta al LLM para resolver pronombres ("borralo", "eso").
+        # ==================== ARMADO DEL PROMPT — UN SOLO LUGAR ====================
+        # BUG real encontrado en producción con Ollama: antes,
+        # inject.build_context() ya devolvía un texto terminado en
+        # "Solicitud actual: X", y este bloque volvía a envolver ESE
+        # resultado dentro de su propio "Pedido actual: ...". Quedaban
+        # DOS etiquetas de "esto es lo que se pidió" anidadas, con el
+        # pedido real enterrado en el medio de un bloque larguísimo —
+        # el modelo terminaba ignorando la directiva de carpeta activa
+        # no porque la ventana no funcionara, sino porque el prompt
+        # entero quedaba confuso. Ahora se arman todas las piezas de
+        # contexto por separado y se pega el pedido LIMPIO una sola
+        # vez, al final, sea cual sea la combinación de piezas activas.
+        partes_contexto = []
+
+        if memory_recall.has_results(recall_results):
+            contexto_memoria = memory_inject.build_context(recall_results)
+            if contexto_memoria:
+                partes_contexto.append(contexto_memoria)
+
+        # ==================== VENTANA DE CONTEXTO CONVERSACIONAL ====================
+        # Reemplaza el "contexto de último turno" (que solo mostraba
+        # nombres de archivo de UN turno atrás). Ahora es una
+        # mini-transcripción de los últimos N turnos reales — incluye
+        # turnos conversacionales, que desde el paso 1 (ver
+        # consolidate.py, kind="conversacion") ya no desaparecen sin
+        # dejar rastro.
         #
-        # Encontrado en producción: "borralo, ya no lo necesito"
-        # (referido a un archivo puntual) generó "rm -r WORKSPACE/*"
-        # dos veces en corridas reales — sin ninguna pista de a qué
-        # archivo se refería "lo", el modelo optó por un wildcard que
-        # "seguro" cubre lo que sea.
+        # Dos motivos para inyectar, encontrados los dos en producción:
+        #   1. Pronombre ("borralo, ya no lo necesito") generaba
+        #      "rm -r WORKSPACE/*" — sin pista de qué archivo, el
+        #      modelo optaba por un wildcard que "seguro" cubre todo.
+        #   2. Continuidad sin pronombre ("ahora creá el index.html"
+        #      después de crear landing_svg/) — el archivo apareció en
+        #      la raíz del workspace, no dentro de la carpeta recién
+        #      creada.
         #
-        # SOLO se inyecta si el pedido tiene pinta de referirse a algo
-        # anterior (pronombre) — inyectarlo SIEMPRE metía contexto
-        # irrelevante en pedidos simples sin pronombre (ej. "lista los
-        # archivos de blog"), y una corrida real mostró justo ese
-        # pedido fallando con CANNOT_DO_THIS después de agregar esto
-        # sin acotar. Ojo con "los"/"las" sueltos: en español son
-        # artículo casi siempre ("los archivos"), no pronombre — un
-        # primer intento de regex los incluía como disparador y
-        # metía contexto irrelevante en cualquier pedido con un
-        # plural. Acá solo dispara con demostrativos inequívocos
-        # (eso/esto/ese/esa) o verbo+pronombre pegado (borralo,
-        # eliminala) — construcción que en español nunca es artículo.
+        # SOLO se inyecta si el pedido tiene pronombre O es una acción
+        # de ESCRITURA (no una consulta) — mismo gate ya probado:
+        # inyectar siempre en TODO pedido metía contexto irrelevante en
+        # consultas simples y generó una regresión real (CANNOT_DO_THIS
+        # en un "lista los archivos de blog" que antes funcionaba).
         pronombre_referencial = re.search(
             r"\b(?:borr|elimin|sac|quit|edit|modific|copi|mov|renombr)\w*(?:lo|la)\b"
             r"|\b(?:esto|eso|aquello|ese|esa|esos|esas)\b",
             user_input.lower(),
         )
-        if pronombre_referencial and self.historial:
-            ultimo = self.historial[-1]
-            tocados = ultimo.get("files_created", []) + ultimo.get("files_modified", [])
-            if tocados:
-                nombres = ", ".join(os.path.basename(p) for p in tocados)
-                prompt_for_llm = f"(El comando anterior tocó: {nombres}.) {prompt_for_llm}"
+        es_consulta = re.match(
+            r"^\s*(?:lista|list[aá]|muestr[ao]|mostrame|ver|cat|busc[aá]|encontr[aá]|grep|find)\b",
+            user_input.lower(),
+        )
+        necesita_contexto = pronombre_referencial or not es_consulta
+
+        ventana_texto = ""
+        hubo_ventana_o_directiva = False
+        if necesita_contexto:
+            ventana_texto = self._build_conversation_window(config.CONTEXT_WINDOW_TURNS)
+            if ventana_texto:
+                partes_contexto.append(ventana_texto)
+                hubo_ventana_o_directiva = True
+
+            # Directiva explícita, no solo mención de pasada en la
+            # ventana — encontrado en producción: el modelo VEÍA
+            # "landing_svg" en la transcripción y lo ignoró igual al
+            # crear index.html en la raíz. Mostrar historia no alcanza,
+            # hace falta una instrucción imperativa. Se verifica que la
+            # carpeta siga existiendo (self-healing si se deshizo el
+            # comando que la creó — undo.py no sincroniza carpeta_activa
+            # explícitamente, esto lo cubre igual).
+            if self.carpeta_activa and os.path.isdir(os.path.join(self.workspace, self.carpeta_activa)):
+                partes_contexto.append(
+                    f"Carpeta de trabajo activa: '{self.carpeta_activa}/'. Si el pedido "
+                    f"no especifica otra ubicación, los archivos y carpetas nuevos van "
+                    f"DENTRO de '{self.carpeta_activa}/', no en la raíz del workspace."
+                )
+                hubo_ventana_o_directiva = True
+
+        if partes_contexto:
+            prompt_for_llm = "\n\n".join(partes_contexto) + f"\n\nPedido actual: {user_input}"
+        else:
+            prompt_for_llm = user_input
 
         # Se resetean acá (no al final) para que si algo de abajo
         # lanza una excepción, la UI no muestre memoria de un turno
         # anterior como si fuera de este.
         self.last_recall_results = recall_results
         self.last_injected = memory_recall.has_results(recall_results)
+        self.last_window_injected = hubo_ventana_o_directiva
         self.last_skill_distilled = None
         self.last_consolidated_episode = None
+        self.last_facts_extracted = []
 
         # Variables que sobreviven al loop (resultado final)
         command = ""
@@ -165,27 +222,78 @@ class ImprovedAgent:
             # 1. Generar comando con el LLM
             command = llm.call_llm(prompt_for_llm)
 
+            contexto_extra = " [+contexto]" if prompt_for_llm != user_input else ""
             logger.info(
                 f"📝 Intento {attempt}/{max_attempts} | "
-                f"Pedido: {user_input!r} → LLM: {command!r}"
+                f"Pedido: {user_input!r}{contexto_extra} → LLM: {command!r}"
             )
+            if attempt == 1 and prompt_for_llm != user_input:
+                # Solo en el 1er intento — en reintentos prompt_for_llm
+                # pasa a ser build_retry_prompt(), que es otra cosa
+                # (no la ventana/contexto de memoria).
+                logger.info(f"   📄 Prompt completo enviado al LLM: {prompt_for_llm!r}")
 
             # Validaciones tempranas (no reintentar, son errores del LLM)
             if command.startswith("ERROR"):
                 return f"❌ {command}", 1, ""
 
             if command == "CANNOT_DO_THIS":
-                return (
+                respuesta_no_entendido = (
                     "🤔 No entendí ese pedido, o todavía no tengo esa capacidad. "
-                    "Probá con algo más específico (ej: 'crea archivo.txt', 'borra carpeta').",
-                    1, ""
+                    "Probá con algo más específico (ej: 'crea archivo.txt', 'borra carpeta')."
                 )
+                # Entry liviana — sin command/files_*, porque no se
+                # ejecutó nada. Antes esta rama cortaba acá sin dejar
+                # NINGÚN rastro (ni en self.historial ni en memoria):
+                # un turno puramente conversacional desaparecía por
+                # completo. Ahora se registra igual que cualquier otro
+                # turno, marcado kind="conversacion" — consolidate.py
+                # (Capa 2) lo va a preservar aunque no toque archivos.
+                entry = {
+                    "timestamp": datetime.now().isoformat(),
+                    "user_input": user_input,
+                    "respuesta": respuesta_no_entendido,
+                    "kind": "conversacion",
+                    "command": None,
+                    "result": "❌",
+                    "exit_code": 1,
+                    "attempts": attempt,
+                    "confidence": 0,
+                    "files_created": [],
+                    "files_modified": [],
+                    "files_deleted": [],
+                    "cwd": self.workspace,
+                    "output": "",
+                }
+                self.historial.append(entry)
+                memory_buffer.append_entry(self.session_id, entry)
+                self.last_consolidated_episode = memory_consolidate.maybe_consolidate(self.session_id)
+
+                # Extracción de facts (paso 4, Opción A determinista) —
+                # se evalúa acá también: "mi proyecto se llama X" puede
+                # aparecer en un pedido que el LLM no supo convertir en
+                # comando.
+                for candidato in memory_store.maybe_extract_facts(user_input):
+                    memory_store.save_fact(candidato["category"], candidato["key"], candidato["value"])
+                    self.last_facts_extracted.append(candidato)
+
+                return respuesta_no_entendido, 1, ""
 
             if not command.strip():
                 return "❌ El LLM devolvió una respuesta vacía (no se ejecutó nada).", 1, ""
 
             # 2. Ejecutar comando (con validación de seguridad, Etapa 1)
-            output, exit_code = executor.run_command(command)
+            output, exit_code, comando_ejecutado = executor.run_command(command, self.carpeta_activa)
+
+            # A partir de acá, "command" pasa a ser el que REALMENTE
+            # corrió (post parse_llm_output + resolve_relative_paths),
+            # no el texto crudo del LLM — el log de "→ LLM: ..." de
+            # arriba ya mostró el crudo, que es lo que corresponde ahí.
+            # Sin este reemplazo, self.historial (y por lo tanto
+            # episodios/memoria) quedaba con el comando VIEJO aunque
+            # el archivo se hubiera creado en el lugar corregido —
+            # encontrado al testear resolve_relative_paths.
+            command = comando_ejecutado
 
             logger.info(f"📋 Resultado | exit_code={exit_code} | output={output[:200]!r}")
 
@@ -234,6 +342,24 @@ class ImprovedAgent:
         files_modified = filesystem.diff_modified(before_state, after_state)
         files_deleted = filesystem.diff_deleted(before_state, after_state)
 
+        # ==================== CARPETA DE TRABAJO ACTIVA ====================
+        # "El último proyecto que arrancaste, gana" — regla determinista:
+        # se actualiza cuando el comando crea una carpeta de PRIMER NIVEL
+        # nueva (directamente bajo el workspace, ej. "landing_svg", no
+        # "landing_svg/images"). Se usa más abajo para inyectar una
+        # instrucción DIRECTIVA, no solo mencionar el nombre de pasada
+        # en la ventana de contexto — encontrado en producción: el
+        # modelo VEÍA "landing_svg" en la transcripción de turnos
+        # previos y lo ignoró igual al crear index.html en la raíz.
+        # Mostrar historia no es lo mismo que dar una instrucción.
+        for path in files_created:
+            if after_state.get(path, {}).get("type") != "dir":
+                continue
+            rel = os.path.relpath(path, self.workspace)
+            if "/" not in rel and "\\" not in rel:
+                self.carpeta_activa = rel
+                logger.info(f"📁 Carpeta de trabajo activa: {rel}")
+
         # ==================== CONTENIDO (soma/memory/content.py) ====================
         # Plomería que content.py necesita: leer los bytes reales de
         # cada archivo tocado (no solo el path) y alimentar la cadena
@@ -273,6 +399,7 @@ class ImprovedAgent:
             "user_input": user_input,  # pedido original — sin esto, recall.search_episodes()
                                         # (grep sobre el episodio crudo) solo matchea contra el
                                         # comando bash, nunca contra las palabras del usuario
+            "kind": "accion" if (files_created or files_modified or files_deleted) else "consulta",
             "command": command,
             "result": "✅" if exit_code == 0 and verification["verified"] else "❌",
             "exit_code": exit_code,
@@ -302,6 +429,12 @@ class ImprovedAgent:
         if skill_candidate:
             self.last_skill_distilled = self._distill_skill(user_input, skill_candidate)
 
+        # Extracción de facts (paso 4, Opción A determinista — ver
+        # DESIGN.md, "Extracción de facts desde la conversación").
+        for candidato in memory_store.maybe_extract_facts(user_input):
+            memory_store.save_fact(candidato["category"], candidato["key"], candidato["value"])
+            self.last_facts_extracted.append(candidato)
+
         # Interpretar resultado en lenguaje natural
         respuesta = llm.explain_result(user_input, command, exit_code, output)
 
@@ -318,6 +451,74 @@ class ImprovedAgent:
         return respuesta, exit_code, output
 
     # ==================== MEMORIA ====================
+
+    def _build_recall_query(self, user_input: str, n: int) -> str:
+        """
+        Combina el pedido actual con el texto de los últimos n turnos
+        para buscar en memoria — reusa recall.tokenize() internamente
+        (dentro de recall.search()), así que alcanza con concatenar
+        texto: si el pedido actual es corto ("agregale un poco más"),
+        solo no tiene palabras suficientes para que recall.search()
+        encuentre algo; las palabras de la ventana (ej. "landing_svg")
+        sí pueden.
+
+        A diferencia de _build_conversation_window (gateada por
+        pronombre/escritura), esto se llama SIEMPRE — ver comentario
+        en el call site.
+
+        Args:
+            user_input: pedido actual del usuario
+            n: cuántos turnos hacia atrás incluir (config.CONTEXT_WINDOW_TURNS)
+
+        Returns:
+            Texto combinado para pasarle a recall.search().
+        """
+        ventana = self.historial[-n:] if n > 0 else []
+        fragmentos = [user_input]
+        for h in ventana:
+            if h.get("user_input"):
+                fragmentos.append(h["user_input"])
+            if h.get("respuesta"):
+                fragmentos.append(h["respuesta"])
+        return " ".join(fragmentos)
+
+    def _build_conversation_window(self, n: int) -> str:
+        """
+        Arma una mini-transcripción de los últimos n turnos
+        (self.historial) — reemplaza el viejo "contexto de último
+        turno" (que solo mostraba nombres de archivo) por texto real
+        de la conversación. Incluye turnos conversacionales (desde el
+        paso 1, kind="conversacion" ya no se pierden).
+
+        self.historial todavía NO tiene la entry del turno actual acá
+        (se arma más adelante en execute_command), así que "últimos n"
+        naturalmente excluye el turno que se está por generar.
+
+        Args:
+            n: cuántos turnos hacia atrás mostrar (config.CONTEXT_WINDOW_TURNS)
+
+        Returns:
+            Texto formateado, o "" si no hay historial todavía (primer
+            turno de la sesión) o ningún turno tenía user_input.
+        """
+        ventana = self.historial[-n:] if n > 0 else []
+        if not ventana:
+            return ""
+
+        lineas = []
+        for h in ventana:
+            pedido = h.get("user_input", "")
+            if not pedido:
+                continue
+            lineas.append(f"  Usuario: {pedido}")
+            respuesta = h.get("respuesta", "")
+            if respuesta:
+                lineas.append(f"  Vos: {respuesta}")
+
+        if not lineas:
+            return ""
+
+        return "Contexto de los últimos turnos:\n" + "\n".join(lineas)
 
     def _distill_skill(self, user_input: str, candidate: dict) -> str:
         """
@@ -359,6 +560,7 @@ class ImprovedAgent:
         memory_buffer.invalidate_last(self.session_id)
         self.last_recall_results = {}
         self.last_injected = False
+        self.last_window_injected = False
         self.last_skill_distilled = None
         self.last_consolidated_episode = None
         return undo_module.undo_last(self.historial)

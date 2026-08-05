@@ -196,31 +196,199 @@ def parse_llm_output(raw: str) -> str:
 
 # ==================== EJECUCIÓN ====================
 
-def run_command(command: str) -> tuple:
+# ==================== RESOLUCIÓN DE RUTAS RELATIVAS ====================
+
+# Redirección de shell: > archivo, >> archivo — captura el operador y
+# el path que le sigue (hasta el próximo espacio o separador de shell).
+_REDIRECT_RE = re.compile(r"(>{1,2})\s*([^\s>&|;]+)")
+
+# touch puede tomar varios archivos: "touch a.txt b.txt" — se captura
+# todo el bloque de argumentos hasta el próximo separador de shell.
+# El separador entre argumentos es SOLO espacio/tab ([ \t]), no \s*
+# genérico — \s* incluye saltos de línea, y en un comando multi-línea
+# ("touch a.txt\necho ... > b.txt") eso hacía que se comiera el
+# comando de la línea siguiente entero como si fuera un argumento más
+# de touch (bug real encontrado al testear esto).
+_TOUCH_RE = re.compile(r"\btouch[ \t]+((?:[^\s;&|]+[ \t]*)+)")
+
+
+def _necesita_prefijo(path: str, carpeta_activa: str) -> bool:
+    """
+    True si este path es candidato a reescribirse con la carpeta
+    activa adelante. Deliberadamente conservador — NO toca:
+      - rutas absolutas (el modelo eligió una ubicación explícita)
+      - rutas que ya tienen un componente de directorio propio (ídem
+        — si el modelo ya puso "otra_carpeta/archivo.txt", fue una
+        decisión suya, no hay nada que "arreglar")
+      - rutas que ya empiezan con la carpeta activa (ya está bien)
+    """
+    if path.startswith("/") or path.startswith("~"):
+        return False
+    if "/" in path or "\\" in path:
+        return False
+    if path.startswith(carpeta_activa):
+        return False
+    return True
+
+
+def _quote_mask(s: str) -> list:
+    """
+    Lista de bools, una por caracter de s: True si esa posición está
+    DENTRO de comillas (simples o dobles). No es un parser de shell
+    completo (no maneja escapes con backslash), pero alcanza para lo
+    que nos importa acá: no confundir un '>' dentro de contenido
+    citado (HTML, texto con comparaciones, etc.) con un operador de
+    redirección real. Bug real encontrado al testear: 'echo "<html>
+    </html>" > archivo' — sin esto, el '>' de '</html>' se interpretaba
+    como redirección y se comía parte del HTML.
+    """
+    mask = [False] * len(s)
+    quote_char = None
+    for i, c in enumerate(s):
+        if quote_char:
+            mask[i] = True
+            if c == quote_char:
+                quote_char = None
+        elif c in ("'", '"'):
+            quote_char = c
+            mask[i] = True  # la comilla de apertura también cuenta como "dentro"
+    return mask
+
+
+def resolve_relative_paths(command: str, carpeta_activa: str, workspace: str) -> str:
+    """
+    Corrección DETERMINISTA de rutas relativas sin carpeta, cuando hay
+    una carpeta de trabajo activa (ver agent.py, self.carpeta_activa).
+
+    Por qué existe: pedirle al LLM que use la carpeta activa (vía
+    directiva en el prompt) se probó en producción con Ollama real y
+    no fue confiable — el modelo puede tener la instrucción justo
+    antes del pedido, sin ruido, y aun así generar la ruta en la raíz.
+    Mismo principio que A9 (bloqueo de wildcards): el sistema corrige
+    DESPUÉS de que el LLM generó el comando, sin depender de que haya
+    entendido nada — no es una sugerencia, es una corrección.
+
+    Alcance ACOTADO a propósito (no todo comando que toque un path):
+    solo redirecciones (`>`, `>>`) y `touch`, que son los patrones
+    reales encontrados en producción para este bug. Reescribir por
+    regex un comando bash arbitrario es más frágil que bloquearlo
+    (bloquear es binario; reescribir tiene más superficie para romper
+    algo no anticipado) — se empieza acotado, no se intenta cubrir
+    todos los casos de una. Respeta comillas (ver _quote_mask): un
+    '>' dentro de contenido citado (ej. HTML en un echo) NO se toca.
+
+    Args:
+        command: comando ya parseado (después de parse_llm_output)
+        carpeta_activa: nombre de la carpeta activa (self.carpeta_activa),
+            o None/"" si no hay ninguna
+        workspace: config.WORKSPACE — para verificar que la carpeta
+            todavía exista antes de usarla (self-healing, igual que
+            en agent.py: si se deshizo el comando que la creó, esto
+            no la usa)
+
+    Returns:
+        El comando, con las rutas relativas corregidas si correspondía.
+        Si no hay carpeta_activa, o no existe en disco, devuelve el
+        comando SIN TOCAR.
+    """
+    if not carpeta_activa:
+        return command
+    if not os.path.isdir(os.path.join(workspace, carpeta_activa)):
+        return command
+
+    original = command
+
+    mask = _quote_mask(command)
+
+    def _redirect_sub(m):
+        if mask[m.start()]:
+            # El '>' cae dentro de una cadena citada — no es
+            # redirección real, no se toca.
+            return m.group(0)
+        operador, path = m.group(1), m.group(2)
+        if _necesita_prefijo(path, carpeta_activa):
+            return f"{operador} {carpeta_activa}/{path}"
+        return m.group(0)
+
+    command = _REDIRECT_RE.sub(_redirect_sub, command)
+
+    # Se recalcula el mask — el comando cambió de longitud/contenido
+    # después de la sustitución de arriba, las posiciones ya no son
+    # las mismas.
+    mask = _quote_mask(command)
+
+    def _touch_sub(m):
+        if mask[m.start()]:
+            return m.group(0)
+        capturado = m.group(1)
+        # Preservar el espacio final tal cual estaba — split()/join()
+        # lo perdería, pegando el próximo operador sin espacio
+        # (ej. "index.html&&" en vez de "index.html &&"). Funciona
+        # igual en bash de cualquier forma, pero mejor no cambiar el
+        # formato del comando más de lo necesario.
+        espacio_final = capturado[len(capturado.rstrip()):]
+        args = capturado.split()
+        nuevos = [
+            f"{carpeta_activa}/{a}" if _necesita_prefijo(a, carpeta_activa) else a
+            for a in args
+        ]
+        return "touch " + " ".join(nuevos) + espacio_final
+
+    command = _TOUCH_RE.sub(_touch_sub, command)
+
+    if command != original:
+        logger.info(f"📁 Ruta corregida hacia '{carpeta_activa}/': {original!r} → {command!r}")
+
+    return command
+
+
+def run_command(command: str, carpeta_activa: str = None) -> tuple:
     """
     Valida seguridad y ejecuta un comando bash en el workspace.
 
     Flujo (Etapa 1 del Plan A):
       1. parse_llm_output() — limpiar formato extra del LLM
-      2. assess_risk() — validar seguridad (A1, A5, A8)
+      1.5. resolve_relative_paths() — corregir rutas relativas hacia
+           la carpeta de trabajo activa (determinista)
+      2. assess_risk() — validar seguridad (A1, A5, A8, A9)
       3. subprocess.run() — ejecutar solo si es seguro
 
+    Args:
+        command: comando crudo del LLM (sin parsear todavía)
+        carpeta_activa: nombre de la carpeta de trabajo activa
+            (self.carpeta_activa en agent.py), o None si no hay
+
     Returns:
-        (output: str, exit_code: int)
+        (output: str, exit_code: int, comando_ejecutado: str)
+
+        comando_ejecutado es el comando REAL que corrió (después de
+        parsear y corregir rutas) — NO el texto crudo del LLM. Sin
+        esto, agent.py guardaba en self.historial (y por lo tanto en
+        episodios/memoria) el comando que el LLM generó, no el que
+        realmente se ejecutó — encontrado al testear resolve_relative_
+        paths: el archivo terminaba en el lugar correcto, pero el
+        registro seguía diciendo la ruta vieja (rota), lo cual además
+        rompía que recall.py pudiera encontrar el episodio buscando
+        por el nombre de la carpeta real.
     """
     # Paso 1: limpiar formato (A4)
     clean_command = parse_llm_output(command)
 
     if not clean_command:
-        return "El LLM devolvió una respuesta que no contiene un comando válido.", 1
+        return "El LLM devolvió una respuesta que no contiene un comando válido.", 1, command
 
-    # Paso 2: validar seguridad (A1, A5, A8)
+    # Paso 1.5: corregir rutas relativas hacia la carpeta activa
+    # (determinista, ver resolve_relative_paths — no depende de que
+    # el LLM haya usado la directiva del prompt)
+    clean_command = resolve_relative_paths(clean_command, carpeta_activa, config.WORKSPACE)
+
+    # Paso 2: validar seguridad (A1, A5, A8, A9)
     risk = assess_risk(clean_command)
 
     if not risk["safe"]:
         reason = risk["blocked_reason"]
         logger.warning(f"⛔ Comando bloqueado: {clean_command!r} — {reason}")
-        return f"⛔ Comando bloqueado por seguridad: {reason}", 1
+        return f"⛔ Comando bloqueado por seguridad: {reason}", 1, clean_command
 
     if risk["warnings"]:
         for w in risk["warnings"]:
@@ -231,16 +399,21 @@ def run_command(command: str) -> tuple:
         result = subprocess.run(
             clean_command,
             shell=True,
-            executable="/bin/bash",
+            executable="/bin/bash",  # sin esto, shell=True usa /bin/sh
+            # (dash en Debian/python:3.11-slim), que NO expande llaves
+            # {a,b,c} — crea una carpeta con ese nombre literal en vez
+            # de varias. El SYSTEM_PROMPT (prompts.py) asume bash
+            # (usa {a,b,c}, [[ ]], etc.), así que el ejecutor tiene que
+            # usar el mismo shell que el LLM asume que existe.
             capture_output=True,
             text=True,
             timeout=config.COMMAND_TIMEOUT,
             cwd=config.WORKSPACE
         )
-        return result.stdout + result.stderr, result.returncode
+        return result.stdout + result.stderr, result.returncode, clean_command
 
     except subprocess.TimeoutExpired:
-        return f"TIMEOUT: Comando tardó más de {config.COMMAND_TIMEOUT} segundos", 1
+        return f"TIMEOUT: Comando tardó más de {config.COMMAND_TIMEOUT} segundos", 1, clean_command
 
     except Exception as e:
-        return f"ERROR: {e}", 1
+        return f"ERROR: {e}", 1, clean_command
