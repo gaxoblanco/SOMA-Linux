@@ -384,6 +384,202 @@ de la Capa 3, en vez de intentar reescribir un episodio ya cerrado. Se
 deja anotado como pendiente de decisión explícita cuando se implemente
 el hook (no bloquea Capas 1-2, que es lo que se construye ahora).
 
+## Memoria conversacional (turnos que no tocan archivos, ventana de contexto)
+
+Hasta acá toda la memoria (episodios, skills, facts) está diseñada
+para **acciones sobre archivos** — `consolidate.py` descarta cualquier
+turno que no toque el filesystem, y el contexto que se le inyecta al
+LLM solo mira el último turno. Esto generó dos problemas reales
+encontrados en producción:
+
+1. Un turno puramente conversacional ("¿te parece bien este nombre?")
+   no deja NINGÚN rastro — ni se registra, ni se puede recuperar
+   después.
+2. El contexto de "último turno" no alcanza si hay una consulta en el
+   medio: crear `landing_svg/` → preguntar algo → pedir `index.html`
+   pierde la referencia a `landing_svg/`, porque el "último turno" ya
+   no es el que la creó.
+
+### Pregunta que motivó el rediseño: ¿el LLM tiene contexto real de la conversación?
+
+Respuesta honesta: **no**. Cada llamada a `llm.call_llm()` es
+esencialmente sin estado — recibe el `SYSTEM_PROMPT`, el pedido
+actual, y como mucho un fragmento curado a mano (contexto de último
+turno, o lo que `recall.search()` encontró si matcheó algo). No hay
+transcripción de la conversación. Se diseñó así por costo (modelo
+local 7B, cada turno ya tarda 3-10s) — pero significa que cada patrón
+de continuidad no anticipado se sigue descubriendo como bug, uno por
+uno (el caso de `landing_svg` es el segundo así).
+
+### Decisión: ventana deslizante (Opción B), no fragmentos curados a mano
+
+Tres opciones evaluadas — seguir parchando caso por caso (barato, pero
+cada patrón nuevo es un bug a cazar), ventana de los últimos N turnos
+(costo medio, cubre continuidad reciente sin crecer sin límite), o
+sesión completa (cubre todo, pero el costo por turno crece sin límite
+a medida que avanza la sesión). Se elige **ventana deslizante**.
+
+```python
+CONTEXT_WINDOW_TURNS = int(os.getenv("CONTEXT_WINDOW_TURNS", "3"))
+```
+
+Se arma como mini-transcripción clara (no como el fragmento ambiguo
+`"(El comando anterior tocó: X)"` de antes — ese formato fue parte de
+lo que confundió al modelo en el bug de `CANNOT_DO_THIS` documentado
+más arriba):
+
+```
+Contexto de los últimos turnos:
+  Usuario: crea la carpeta landing_svg con subcarpetas images y styles
+  Vos: Listo, ya tenés landing_svg/images y landing_svg/styles creadas.
+  Usuario: ¿está bien ese nombre?
+  Vos: Sí, es un nombre claro para el proyecto.
+
+Pedido actual: ahora crea el index.html con contenido minimo
+```
+
+**Se mantiene el gate de pronombre/escritura-vs-consulta** (ya probado,
+evitó una regresión real) para decidir SI se inyecta esta
+mini-transcripción — lo que cambia es el CONTENIDO (ventana de N
+turnos con texto real, en vez de un fragmento de un solo turno con
+solo nombres de archivo).
+
+### Extracción de palabras clave → amplía recall.search()
+
+Además de mostrarle la ventana al LLM, las palabras de esos mismos N
+turnos se usan para ENRIQUECER la búsqueda en memoria de más atrás —
+si el pedido actual es corto ("agregale un poco más"), solo no tiene
+palabras suficientes para que `recall.search()` encuentre algo; las
+palabras de la ventana (ej. "landing_svg", "blog") sí pueden.
+
+```python
+def _build_recall_query(user_input: str, window_turns: list) -> str:
+    """
+    Combina el pedido actual con el texto de los últimos N turnos
+    para buscar en memoria — reusa recall.tokenize() internamente
+    (ya filtra stopwords), así que alcanza con concatenar texto.
+    """
+    contexto = " ".join(
+        f"{t.get('user_input', '')} {t.get('respuesta', '')}"
+        for t in window_turns
+    )
+    return f"{contexto} {user_input}"
+```
+
+A diferencia de la mini-transcripción (gateada), esto se aplica
+**siempre**, incluso en consultas — ampliar qué tan atrás busca
+`recall.search()` no tiene el mismo riesgo de confundir al modelo que
+mostrarle texto ambiguo de un turno anterior, porque el resultado pasa
+por `inject.py` (ya formatea con un rótulo claro, "Contexto de tu
+memoria: ...", separado del pedido).
+
+### Conservar turnos conversacionales (para que la ventana tenga algo que mostrar)
+
+Sin esto, la ventana de los últimos N turnos estaría casi siempre
+vacía de conversación real — `agent.py` corta antes de crear una
+entry cuando el LLM responde `CANNOT_DO_THIS`, así que hoy ni
+`self.historial` (en memoria, vive mientras corre la sesión) tiene
+registro de turnos puramente conversacionales.
+
+Cambios:
+- `agent.py`: `CANNOT_DO_THIS` (y cualquier respuesta sin comando
+  bash real) arma una entry liviana (`user_input` + `respuesta`, sin
+  `command`/`files_*`) en vez de cortar antes de registrar nada.
+- `consolidate.py`: nuevo campo `entry["kind"]`
+  (`"accion"` / `"consulta"` / `"conversacion"`). La regla de
+  supervivencia de la Capa 2 pasa de "sobrevivió un archivo" a
+  "sobrevivió un archivo, **o** es conversación" — las consultas
+  puras (`ls`, `cat`) siguen descartándose, no cambia eso.
+
+### Extracción de facts desde la conversación (Opción A — determinista)
+
+Mismo dilema que la tarea 3 de Capa 3 (resumen semántico): un LLM
+decidiendo qué vale la pena recordar de la charla cruza la frontera
+que venimos cuidando. Para v1: patrones regex explícitos
+("siempre...", "de ahora en más...", "mi proyecto se llama...") —
+mismo mecanismo ya probado que detecta `undo`. Cobertura acotada pero
+predecible; guardar vía LLM (Opción B, no implementada) queda anotado
+para cuando se decida cruzar esa frontera en general, junto con la
+tarea 3 de Capa 3 — es la misma decisión de fondo, tiene sentido
+resolverlas juntas y no por separado.
+
+### Orden de implementación (esta sección)
+
+1. `consolidate.py` + `agent.py` — conservar turnos conversacionales
+   (`entry["kind"]`, `CANNOT_DO_THIS` registra en vez de cortar)
+2. `agent.py` — ventana deslizante reemplaza el contexto de "último
+   turno" (mismo gate de pronombre/escritura, contenido nuevo)
+3. `agent.py` — `_build_recall_query()`, aplicado siempre (sin gate)
+4. Facts automáticos (Opción A, regex) — el más independiente de los
+   cuatro, se puede hacer en cualquier momento
+
+## Reportes de inconsistencia (memoria vs. filesystem real)
+
+`content.py` guarda qué CREE la memoria que tiene cada archivo (su
+cadena de hashes) — pero nada garantiza que coincida con la realidad:
+alguien puede editar/borrar un archivo por fuera del agente (a mano,
+otro proceso), y la memoria queda desactualizada sin que nadie se
+entere hasta que ya es tarde.
+
+### Alcance: solo archivos, no memoria conversacional
+
+Esto valida específicamente lo que `content.py` trackea (archivos con
+hash) contra el filesystem real — no toca episodios, facts, ni turnos
+conversacionales. Es determinista, sin LLM, mismo espíritu que el GC
+de Capa 3.
+
+### `soma/memory/reportes.py` — nuevo módulo, nueva carpeta en el árbol
+
+```
+data/memory/
+├── ... (episodes/, skills/, facts/, content/, _buffer/)
+└── reportes/
+    └── index.json   ← {path: {tipo, detectado_en, detalle}}
+```
+
+Tres tipos de inconsistencia:
+- `borrado_externo` — memoria dice vivo, no existe en disco
+- `aparecio_externo` — memoria dice borrado, existe en disco
+- `contenido_diferente` — existe, pero el hash real no coincide con
+  el último que la memoria registró (se editó por fuera del agente)
+
+**Se autoresuelve**: si en un chequeo posterior el path vuelve a estar
+consistente, el reporte se borra solo — sin esto, quedarían reportes
+viejos colgados para siempre, y alguien tendría que "descartarlos" a
+mano.
+
+### Una sola función de chequeo, dos frecuencias de uso
+
+`reportes.check_path(path)` es la pieza compartida — chequea UN path
+puntual, guarda o resuelve el reporte según corresponda. La reusan:
+
+1. **`sleep.py` (Capa 3, diario)** — `check_all_tracked()` recorre
+   TODOS los paths que `content.py` trackea, llamando a `check_path()`
+   por cada uno. Cubre todo lo que nadie tocó recientemente.
+2. **`agent.py` (en vivo, cada turno)** — chequea solo el/los paths
+   relevantes a ESE turno, bajo dos criterios (heurística, no
+   perfecta):
+   - **Tocado**: aparece en `files_created`/`modified`/`deleted` de
+     este turno.
+   - **Mencionado**: el nombre del archivo aparece en el pedido o en
+     el comando, aunque no haya diff (ej. una lectura pura con `cat`).
+     El costo de un falso positivo acá es bajo (un aviso de más, no
+     una acción rota), así que la heurística floja es aceptable.
+
+   Si `check_path()` encuentra algo, se suma a la respuesta natural
+   del turno — el usuario lo ve en el momento en que está trabajando
+   con ese archivo, no como una lista separada que tiene que ir a
+   revisar aparte. El chequeo en vivo es MÁS oportuno que esperar el
+   barrido diario, pero no lo reemplaza: un archivo que nadie
+   menciona ni toca solo se detecta en el barrido de `sleep.py`.
+
+### Reporta, no corrige sola
+
+Mismo principio que el resto de Capa 3: esto **propone** información,
+no actúa. Si la memoria y el disco no coinciden, es una señal de que
+pasó algo raro — corregir el hash guardado automáticamente estaría
+tapando esa señal en vez de mostrarla. El usuario decide qué hacer.
+
 ## Integración con `agent.py`
 
 Un solo punto de inyección, sin alterar el resto del loop:
