@@ -11,6 +11,7 @@ sean deterministas y no delegadas a un LLM.
 """
 
 import os
+import re
 import json
 import logging
 from datetime import datetime
@@ -228,6 +229,59 @@ def load_facts(category: str) -> Dict:
         return {}
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def maybe_extract_facts(user_input: str) -> List[Dict]:
+    """
+    Detecta patrones deterministas de "esto es un hecho que vale la
+    pena recordar" en el pedido del usuario — Opción A del plan (ver
+    DESIGN.md, "Extracción de facts desde la conversación"). Mismo
+    mecanismo que ya usa agent.py para detectar "deshacer": regex
+    explícito, sin LLM, cobertura acotada pero 100% predecible.
+
+    Una Opción B (LLM decidiendo qué vale la pena recordar) cruzaría
+    la misma frontera que la tarea 3 de sleep.py (resumen semántico)
+    — queda anotada para cuando se decida cruzar esa frontera en
+    general, no implementada acá.
+
+    NO guarda nada — devuelve candidatos, el caller (agent.py) decide
+    si los guarda vía save_fact().
+
+    Args:
+        user_input: pedido del usuario, tal cual (sin normalizar —
+            los patrones son case-insensitive por su cuenta)
+
+    Returns:
+        Lista de dicts {"category", "key", "value"} — puede estar
+        vacía si no matcheó ningún patrón.
+    """
+    text_lower = user_input.lower()
+    candidatos = []
+
+    # Nombre de proyecto: "mi proyecto se llama X" / "el proyecto se
+    # llama X" / "esta carpeta se llama X"
+    m = re.search(
+        r"(?:mi proyecto|el proyecto|este proyecto|esta carpeta)\s+se llama\s+([\w./\-]+)",
+        text_lower,
+    )
+    if m:
+        candidatos.append({"category": "proyecto", "key": "nombre", "value": m.group(1)})
+
+    # Preferencia general: "siempre X" / "de ahora en más X" / "a
+    # partir de ahora X" / "en adelante X" — se guarda el texto crudo
+    # de la instrucción bajo una clave derivada de ese mismo texto
+    # (mismo mecanismo de slug que ya usa _distill_skill en agent.py).
+    m = re.search(
+        r"(?:siempre|de ahora en (?:m[aá]s|adelante)|a partir de ahora|en adelante)\s+(.+)",
+        text_lower,
+    )
+    if m:
+        instruccion = m.group(1).strip().rstrip(".!")
+        if instruccion:
+            slug = re.sub(r"[^a-z0-9]+", "_", instruccion).strip("_")[:40] or "preferencia"
+            candidatos.append({"category": "preferencias", "key": slug, "value": instruccion})
+
+    return candidatos
 
 
 def list_fact_categories() -> List[str]:

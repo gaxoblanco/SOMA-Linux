@@ -16,9 +16,19 @@ from soma.memory import store
 logger = logging.getLogger(__name__)
 
 
-def build_context(user_input: str, recall_results: Dict) -> str:
+def build_context(recall_results: Dict) -> str:
     """
-    Arma el texto que reemplaza a user_input antes de llamar al LLM.
+    Arma el BLOQUE de contexto de memoria — ya no incluye el pedido
+    del usuario pegado al final. Eso lo arma agent.py, en un único
+    lugar, junto con la ventana de conversación y la directiva de
+    carpeta activa (si corresponden), terminando SIEMPRE en un solo
+    "Pedido actual: {user_input}" limpio.
+
+    ANTES esta función devolvía el bloque + "Solicitud actual: X", y
+    agent.py podía volver a envolver ESE resultado dentro de su propio
+    "Pedido actual: ..." — quedaban dos etiquetas de "esto es lo que
+    se pidió" anidadas, con el pedido real enterrado en el medio. Bug
+    real, encontrado en producción con Ollama (ver DESIGN.md).
 
     Prioridad de lo que se muestra (de más a menos accionable):
       1. skill — ya existe un comando que resolvió algo parecido
@@ -31,13 +41,11 @@ def build_context(user_input: str, recall_results: Dict) -> str:
     degradar la respuesta del modelo local.
 
     Args:
-        user_input: pedido original del usuario, sin tocar
-        recall_results: lo que devuelve recall.search(user_input)
+        recall_results: lo que devuelve recall.search(...)
 
     Returns:
-        Texto para pasarle a llm.call_llm() como user_input. Si no
-        había nada que inyectar, devuelve user_input sin modificar
-        (no agrega ruido cuando no hay memoria relevante).
+        El bloque de contexto, o "" si no había nada que inyectar
+        (agent.py decide qué hacer con eso, no asume texto de más).
     """
     lines = []
 
@@ -75,7 +83,7 @@ def build_context(user_input: str, recall_results: Dict) -> str:
         lines.append("Ya hiciste algo relacionado con esto en una sesión anterior.")
 
     if not lines:
-        return user_input
+        return ""
 
     context_block = "\n".join(f"- {l}" for l in lines)
     logger.info(f"🧠 Inyectando contexto de memoria ({len(lines)} ítem/s)")
@@ -83,6 +91,5 @@ def build_context(user_input: str, recall_results: Dict) -> str:
     return (
         "Contexto de tu memoria (puede ayudarte a elegir el comando, "
         "pero seguí respondiendo SOLO con el comando, nada más):\n"
-        f"{context_block}\n\n"
-        f"Solicitud actual: {user_input}"
+        f"{context_block}"
     )

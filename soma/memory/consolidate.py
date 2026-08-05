@@ -97,12 +97,22 @@ def consolidate_session(session_id: str) -> Optional[str]:
             or filtered["files_modified"]
             or filtered["files_deleted"]
         )
-        if not touched_survived:
-            # Sin cambios de archivo sobrevivientes: consulta pura (ls,
-            # cat, etc.) o comando cuyo único efecto fue efímero. Se
-            # descarta del episodio — no significa que se pierda del
-            # todo: si generó una skill, esa se guarda aparte (regla
-            # independiente, evaluada por turno en el hook de agent.py).
+        es_conversacion = entry.get("kind") == "conversacion"
+
+        if not touched_survived and not es_conversacion:
+            # Sin cambios de archivo sobrevivientes Y no es un turno
+            # conversacional: consulta pura (ls, cat, etc.) o comando
+            # cuyo único efecto fue efímero. Se descarta del episodio
+            # — no significa que se pierda del todo: si generó una
+            # skill, esa se guarda aparte (regla independiente,
+            # evaluada por turno en el hook de agent.py).
+            #
+            # Los turnos conversacionales (kind="conversacion" —
+            # típicamente CANNOT_DO_THIS, o cualquier respuesta sin
+            # comando bash) SÍ sobreviven aunque no toquen archivos:
+            # son la memoria que la ventana deslizante de contexto
+            # (ver DESIGN.md, "Memoria conversacional") necesita para
+            # tener algo real que mostrarle al LLM.
             continue
 
         consolidated_turns.append(filtered)
