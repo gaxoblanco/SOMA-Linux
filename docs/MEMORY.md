@@ -528,7 +528,7 @@ hash) contra el filesystem real — no toca episodios, facts, ni turnos
 conversacionales. Es determinista, sin LLM, mismo espíritu que el GC
 de Capa 3.
 
-### `soma/memory/reportes.py` — nuevo módulo, nueva carpeta en el árbol
+### `soma/memory/reports.py` — nuevo módulo, nueva carpeta en el árbol
 
 ```
 data/memory/
@@ -550,7 +550,7 @@ mano.
 
 ### Una sola función de chequeo, dos frecuencias de uso
 
-`reportes.check_path(path)` es la pieza compartida — chequea UN path
+`reports.check_path(path)` es la pieza compartida — chequea UN path
 puntual, guarda o resuelve el reporte según corresponda. La reusan:
 
 1. **`sleep.py` (Capa 3, diario)** — `check_all_tracked()` recorre
