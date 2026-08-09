@@ -21,11 +21,12 @@ después de esa ventana es la función de la tarea, no un accidente.
 """
 
 import os
+import json
 import logging
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional
 
-from soma.memory import content
+from soma.memory import content, store
 
 logger = logging.getLogger(__name__)
 
@@ -172,8 +173,8 @@ def check_integridad_archivos() -> Dict:
     compartida con el chequeo en vivo de agent.py (mismo chequeo,
     distinta frecuencia de uso, ver DESIGN.md).
     """
-    from soma.memory import reports
-    return reports.check_all_tracked()
+    from soma.memory import reportes
+    return reportes.check_all_tracked()
 
 
 # ==================== PUNTO DE ENTRADA ====================
@@ -201,4 +202,32 @@ def run_maintenance() -> Dict:
         except NotImplementedError as e:
             results[name] = f"pendiente: {e}"
 
+    _marcar_mantenimiento_corrido()
     return results
+
+
+# ==================== MARCADOR DE ÚLTIMO MANTENIMIENTO ====================
+# Usado por soma/services/incidentes.py (Escenario 2 — "incidentes
+# desde el último mantenimiento") para saber desde qué timestamp
+# filtrar, sin que ese subsistema tenga que conocer nada de CÓMO se
+# corre el mantenimiento acá — solo lee este marcador.
+
+ULTIMO_MANTENIMIENTO_PATH = os.path.join(store.MEMORY_ROOT, "ultimo_mantenimiento.json")
+
+
+def _marcar_mantenimiento_corrido() -> None:
+    os.makedirs(os.path.dirname(ULTIMO_MANTENIMIENTO_PATH), exist_ok=True)
+    with open(ULTIMO_MANTENIMIENTO_PATH, "w", encoding="utf-8") as f:
+        json.dump({"timestamp": datetime.now().isoformat()}, f)
+
+
+def ultimo_mantenimiento() -> Optional[str]:
+    """
+    Timestamp ISO de la última vez que corrió run_maintenance(), o
+    None si todavía no corrió nunca (en ese caso, quien consulte esto
+    debería tratarlo como "desde siempre", no como "nunca hay nada").
+    """
+    if not os.path.isfile(ULTIMO_MANTENIMIENTO_PATH):
+        return None
+    with open(ULTIMO_MANTENIMIENTO_PATH, "r", encoding="utf-8") as f:
+        return json.load(f).get("timestamp")

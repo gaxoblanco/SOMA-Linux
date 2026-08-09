@@ -1,5 +1,5 @@
 """
-soma/memory/reports.py — Inconsistencias entre memoria y filesystem real.
+soma/memory/reportes.py — Inconsistencias entre memoria y filesystem real.
 
 Responsabilidad única: comparar lo que content.py CREE que tiene un
 path (su hash actual) contra el estado real del disco, y guardar/
