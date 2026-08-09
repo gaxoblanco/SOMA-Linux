@@ -3,9 +3,12 @@ FROM python:3.11-slim
 WORKDIR /app
 
 # System dependencies
-# Agrega 'ip' y 'ss' (T28/T30 de la suite de red fallaban
-# con "command not found" porque python:3.11-slim no los trae por
-# default).
+# Agrega 'procps' (ps, free, pkill, kill, top) — soma/services/
+# (RamHog/DiscoHog) necesita que el agente pueda diagnosticar y matar
+# procesos de verdad; sin esto, "ps aux"/"free -h"/"pkill -f X" fallan
+# con "command not found", mismo patrón que el de ip/ss. 'psmisc' de
+# más, por las dudas — algunas versiones de Debian separan ahí
+# killall/fuser, no cuesta nada tenerlo.
 RUN apt-get update && apt-get install -y \
     build-essential \
     curl \
@@ -13,6 +16,8 @@ RUN apt-get update && apt-get install -y \
     iproute2 \
     net-tools \
     dnsutils \
+    procps \
+    psmisc \
     && rm -rf /var/lib/apt/lists/*
 
 # Python dependencies

@@ -18,6 +18,7 @@ services:
       - ./soma:/app/soma
       - ./simple_chatbot.py:/app/simple_chatbot.py
       - ./app.py:/app/app.py
+      - ./tests:/app/tests
     dns:
       - 8.8.8.8
       - 8.8.4.4
