@@ -29,6 +29,7 @@ huggingface-hub>=1.20.0          # Para HuggingFace Inference API (chat completi
 # --- UTILITIES ---
 python-dotenv==1.0.0             # Cargar variables de entorno
 pyyaml==6.0.1                    # YAML parsing
+psutil==7.0.0                    # soma/services/ - medir RAM real (RecursoCreciente)
 
 # --- LOGGING ---
 python-json-logger==2.0.7        # Structured JSON logging
