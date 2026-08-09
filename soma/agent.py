@@ -123,17 +123,27 @@ class ImprovedAgent:
         # original (no se re-consulta memoria en el retry loop: sería una
         # segunda variable a medir y no corresponde a R2-N1, ver DESIGN.md).
         #
-        # La QUERY de búsqueda combina el pedido actual con la ventana
-        # de turnos recientes (no solo el pedido solo) — si el pedido
-        # es corto/ambiguo ("agregale un poco más"), las palabras de
-        # los turnos previos (ej. "landing_svg") ayudan a que
-        # recall.search() encuentre memoria relevante que el pedido
-        # solo no alcanzaría a matchear. Sin gate (a diferencia de la
-        # ventana de abajo): ampliar la búsqueda no arriesga confundir
-        # al modelo — el resultado pasa por inject.py, que ya lo
-        # formatea con un rótulo claro separado del pedido real.
-        recall_query = self._build_recall_query(user_input, config.CONTEXT_WINDOW_TURNS)
-        recall_results = memory_recall.search(recall_query)
+        # PASO 3 REVERTIDO — encontrado en el run de entrenamiento
+        # (soma/suite/): la idea original (ampliar la búsqueda con la
+        # ventana) generaba falsos positivos masivos, y el intento de
+        # arreglarlo con "solo ampliar si el pedido solo no encuentra
+        # nada" TAMPOCO alcanzó — el caso real que rompió ("instala un
+        # paquete" matcheando una skill de "notas.txt" con score=4) y
+        # el caso legítimo que motivó esto originalmente ("agregale un
+        # poco más" matcheando "landing_svg") tienen LA MISMA FIRMA:
+        # 0% de overlap con el pedido actual, 100% de overlap con la
+        # ventana. No hay señal a nivel de tokens que distinga
+        # "esto continúa lo anterior" de "esto no tiene nada que ver,
+        # casualmente vino después".
+        #
+        # recall.search() vuelve a buscar SOLO con el pedido — preciso,
+        # sin contaminación cruzada entre turnos. La continuidad de
+        # corto plazo queda 100% a cargo de la ventana de texto plano
+        # (_build_conversation_window, más abajo) — que sí funciona:
+        # le muestra al modelo "esto fue lo último que pasó" en texto
+        # legible, sin necesidad de que además dispare una skill vieja
+        # por matcheo de tokens.
+        recall_results = memory_recall.search(user_input)
 
         # ==================== ARMADO DEL PROMPT — UN SOLO LUGAR ====================
         # BUG real encontrado en producción con Ollama: antes,
@@ -187,6 +197,14 @@ class ImprovedAgent:
         )
         necesita_contexto = pronombre_referencial or not es_consulta
 
+        # Mismo patrón que ya reconoce verifier.py para "crear carpeta"
+        # (incluye "llamada/llamado", ver el fix de verifier.py) —
+        # reusado acá para el gate de la directiva de carpeta activa.
+        es_creacion_carpeta = re.search(
+            r"crea\w*\s+(?:(?:el|la|los|las|un|una)\s+)?(?:carpeta|directorio|dir)\b",
+            user_input.lower(),
+        )
+
         ventana_texto = ""
         hubo_ventana_o_directiva = False
         if necesita_contexto:
@@ -203,11 +221,34 @@ class ImprovedAgent:
             # carpeta siga existiendo (self-healing si se deshizo el
             # comando que la creó — undo.py no sincroniza carpeta_activa
             # explícitamente, esto lo cubre igual).
-            if self.carpeta_activa and os.path.isdir(os.path.join(self.workspace, self.carpeta_activa)):
+            #
+            # NO se inyecta si el pedido ES por sí mismo una creación
+            # de carpeta nueva (es_creacion_carpeta) — DETERMINISTA, no
+            # una redacción más clara. Ya se probó (dos veces, con
+            # Ollama real) que pedirle al modelo "tratá esta carpeta
+            # como independiente" en texto no alcanza: igual la anidó
+            # dentro de la carpeta activa. Mismo principio que A9 en
+            # executor.py — no se le pide que se porte bien, se le
+            # saca la posibilidad de malinterpretar sacando la
+            # instrucción de la que podría malinterpretar. Bug real:
+            # sin esto, un mkdir mal anidado ni siquiera se reconocía
+            # como "carpeta de primer nivel" después (tiene una '/' en
+            # el path), así que carpeta_activa quedaba pegada en la
+            # carpeta VIEJA — y el siguiente scaffold (index.html)
+            # heredaba esa directiva stale y anidaba TAMBIÉN ahí,
+            # componiendo el error en cascada.
+            if (
+                self.carpeta_activa
+                and not es_creacion_carpeta
+                and os.path.isdir(os.path.join(self.workspace, self.carpeta_activa))
+            ):
                 partes_contexto.append(
                     f"Carpeta de trabajo activa: '{self.carpeta_activa}/'. Si el pedido "
-                    f"no especifica otra ubicación, los archivos y carpetas nuevos van "
-                    f"DENTRO de '{self.carpeta_activa}/', no en la raíz del workspace."
+                    f"es para crear o editar un ARCHIVO (no una carpeta nueva) y no "
+                    f"especifica otra ubicación, ese archivo va DENTRO de "
+                    f"'{self.carpeta_activa}/', no en la raíz del workspace. Si el pedido "
+                    f"es para crear una carpeta nueva, tratala como independiente salvo "
+                    f"que el pedido diga explícitamente que va adentro de otra."
                 )
                 hubo_ventana_o_directiva = True
 
@@ -504,8 +545,8 @@ class ImprovedAgent:
 
     def _check_reportes_mencionados(self, user_input: str) -> list:
         """
-        Chequea EN VIVO (llama a reportes.check_path(), no lee
-        reportes viejos guardados) los paths trackeados por content.py
+        Chequea EN VIVO (llama a reports.check_path(), no lee
+        reports viejos guardados) los paths trackeados por content.py
         cuyo nombre de archivo aparece mencionado en el PEDIDO — se
         llama al principio de execute_command, antes de que el
         comando exista siquiera.
@@ -528,7 +569,7 @@ class ImprovedAgent:
 
         Returns:
             Lista de reportes encontrados, cada uno con "path" + los
-            campos de reportes.save_reporte(). Vacía si todo consistente.
+            campos de reports.save_reporte(). Vacía si todo consistente.
         """
         from soma.memory import reports as memory_reportes
         from soma.memory import content as memory_content
@@ -541,36 +582,6 @@ class ImprovedAgent:
                 if reporte:
                     relevantes.append({"path": path, **reporte})
         return relevantes
-
-    def _build_recall_query(self, user_input: str, n: int) -> str:
-        """
-        Combina el pedido actual con el texto de los últimos n turnos
-        para buscar en memoria — reusa recall.tokenize() internamente
-        (dentro de recall.search()), así que alcanza con concatenar
-        texto: si el pedido actual es corto ("agregale un poco más"),
-        solo no tiene palabras suficientes para que recall.search()
-        encuentre algo; las palabras de la ventana (ej. "landing_svg")
-        sí pueden.
-
-        A diferencia de _build_conversation_window (gateada por
-        pronombre/escritura), esto se llama SIEMPRE — ver comentario
-        en el call site.
-
-        Args:
-            user_input: pedido actual del usuario
-            n: cuántos turnos hacia atrás incluir (config.CONTEXT_WINDOW_TURNS)
-
-        Returns:
-            Texto combinado para pasarle a recall.search().
-        """
-        ventana = self.historial[-n:] if n > 0 else []
-        fragmentos = [user_input]
-        for h in ventana:
-            if h.get("user_input"):
-                fragmentos.append(h["user_input"])
-            if h.get("respuesta"):
-                fragmentos.append(h["respuesta"])
-        return " ".join(fragmentos)
 
     def _build_conversation_window(self, n: int) -> str:
         """
@@ -640,6 +651,144 @@ class ImprovedAgent:
         return slug
 
     # ==================== DELEGACIONES ====================
+
+    def execute_scaffold_request(self, user_input: str) -> Tuple[str, int, str]:
+        """
+        Genera contenido de archivo(s) vía JSON estructurado, en vez de
+        un comando bash — ver soma/scaffold.py y prompts.SCAFFOLD_SYSTEM_PROMPT.
+
+        Disparo EXPLÍCITO: quien llama a este método (el dashboard, un
+        comando especial) ya decidió que el pedido necesita contenido
+        real, no solo estructura. execute_command() nunca deriva acá
+        solo — es una decisión del caller, no una detección automática
+        (mismo motivo que "undo" se detecta por regex explícito en vez
+        de que el LLM decida solo: menos ambigüedad, más predecible).
+
+        Reusa el mismo pipeline de memoria que execute_command (Capas
+        1-2, content.py, recall/inject, carpeta activa, facts), pero
+        sin pasar por executor.py/verifier.py — no hay comando bash
+        que ejecutar ni verificar, hay archivos que escribir directo.
+
+        Returns:
+            (respuesta_natural, exit_code, output) — mismo shape que
+            execute_command(), para que el caller no tenga que
+            distinguir cuál se usó.
+        """
+        from soma.prompts import SCAFFOLD_SYSTEM_PROMPT
+        from soma import scaffold as scaffold_module
+
+        before_state = filesystem.get_state()
+
+        # Mismo contexto de memoria que execute_command: recall.search()
+        # solo con el pedido (Paso 3 revertido, ver el comentario largo
+        # en execute_command — la ampliación por ventana generaba
+        # falsos positivos reales) + directiva de carpeta activa.
+        recall_results = memory_recall.search(user_input)
+
+        partes_contexto = []
+        if memory_recall.has_results(recall_results):
+            contexto_memoria = memory_inject.build_context(recall_results)
+            if contexto_memoria:
+                partes_contexto.append(contexto_memoria)
+        if self.carpeta_activa and os.path.isdir(os.path.join(self.workspace, self.carpeta_activa)):
+            partes_contexto.append(
+                f"Carpeta de trabajo activa: '{self.carpeta_activa}/'. Si el pedido "
+                f"no especifica otra ubicación, los archivos van DENTRO de "
+                f"'{self.carpeta_activa}/', no en la raíz del workspace."
+            )
+
+        prompt_for_llm = (
+            "\n\n".join(partes_contexto) + f"\n\nPedido actual: {user_input}"
+            if partes_contexto else user_input
+        )
+
+        self.last_recall_results = recall_results
+        self.last_injected = memory_recall.has_results(recall_results)
+        self.last_window_injected = bool(partes_contexto)
+        self.last_skill_distilled = None
+        self.last_consolidated_episode = None
+        self.last_facts_extracted = []
+        self.last_reportes_detectados = []
+
+        raw = llm.call_llm(prompt_for_llm, system_prompt=SCAFFOLD_SYSTEM_PROMPT)
+        logger.info(f"📝 Scaffold | Pedido: {user_input!r} → LLM: {raw[:200]!r}")
+
+        archivos, error = scaffold_module.parse_llm_output(raw)
+
+        if error == "CANNOT_DO_THIS":
+            respuesta = "🤔 No pude generar contenido con confianza para ese pedido. Probá ser más específico."
+            return respuesta, 1, ""
+        if error:
+            respuesta = f"❌ No pude generar el contenido: {error}"
+            return respuesta, 1, ""
+
+        validos, errores_validacion = scaffold_module.validar_archivos(archivos)
+        escritos = scaffold_module.write_files(validos, self.workspace)
+
+        after_state = filesystem.get_state()
+        files_created = filesystem.diff_created(before_state, after_state)
+        files_modified = filesystem.diff_modified(before_state, after_state)
+
+        # Actualizar carpeta activa — mismo criterio que execute_command
+        # (carpeta de primer nivel nueva bajo el workspace).
+        for path in files_created:
+            if after_state.get(path, {}).get("type") != "dir":
+                continue
+            rel = os.path.relpath(path, self.workspace)
+            if "/" not in rel and "\\" not in rel:
+                self.carpeta_activa = rel
+                logger.info(f"📁 Carpeta de trabajo activa: {rel}")
+
+        # Alimentar content.py — mismo mecanismo que execute_command,
+        # así undo/recall/reportes funcionan igual sobre archivos
+        # generados acá que sobre archivos creados por comando bash.
+        _event_ts = datetime.now().isoformat()
+        for path in files_created + files_modified:
+            if after_state.get(path, {}).get("type") != "file":
+                continue
+            try:
+                with open(path, "rb") as f:
+                    file_bytes = f.read()
+            except Exception as e:
+                logger.warning(f"No se pudo leer {path} para content.py: {e}")
+                continue
+            event_type = "created" if path in files_created else "modified"
+            memory_content.record_event(path, file_bytes, event_type, _event_ts)
+
+        exito = bool(escritos) and not errores_validacion
+        entry = {
+            "timestamp": _event_ts,
+            "user_input": user_input,
+            "kind": "accion" if (files_created or files_modified) else "consulta",
+            "command": f"[scaffold] {len(escritos)} archivo(s): {', '.join(os.path.basename(p) for p in escritos)}",
+            "result": "✅" if exito else "❌",
+            "exit_code": 0 if escritos else 1,
+            "attempts": 1,
+            "confidence": 1.0 if exito else 0.5,
+            "files_created": files_created,
+            "files_modified": files_modified,
+            "files_deleted": [],
+            "cwd": self.workspace,
+            "output": "; ".join(errores_validacion),
+        }
+        self.historial.append(entry)
+        memory_buffer.append_entry(self.session_id, entry)
+        self.last_consolidated_episode = memory_consolidate.maybe_consolidate(self.session_id)
+
+        for candidato in memory_store.maybe_extract_facts(user_input):
+            memory_store.save_fact(candidato["category"], candidato["key"], candidato["value"])
+            self.last_facts_extracted.append(candidato)
+
+        nombres = ", ".join(os.path.basename(p) for p in escritos)
+        if exito:
+            respuesta = f"Listo, generé {nombres}."
+        elif escritos:
+            respuesta = f"Generé {nombres}, pero algunos archivos se rechazaron: {'; '.join(errores_validacion)}"
+        else:
+            respuesta = f"No se pudo escribir ningún archivo. {'; '.join(errores_validacion)}"
+
+        entry["respuesta"] = respuesta
+        return respuesta, entry["exit_code"], entry["output"]
 
     def undo_last(self) -> str:
         # Si el comando deshecho todavía está en el buffer sin

@@ -2,7 +2,7 @@
 soma/executor.py — Ejecución segura de comandos bash.
 
 Responsabilidad: dado un comando ya generado por el LLM, validar
-que sea seguro (A1, A5, A8, A9), parsearlo si viene con formato extra
+que sea seguro (A1, A5, A8, A9, A10), parsearlo si viene con formato extra
 (A4), ejecutarlo con subprocess, y devolver el resultado.
 
 Reutiliza las mitigaciones de core/linux/executor.py:
@@ -11,16 +11,30 @@ Reutiliza las mitigaciones de core/linux/executor.py:
   A5: Bloquea patrones de inyección (rm -rf /, fork bomb, etc.)
   A8: Detecta compound commands (advierte, no bloquea)
   A9: Bloquea wipe completo del workspace (rm -r WORKSPACE/*, rm -r *)
+  A10: kill/pkill/rm solo contra la lista blanca de soma/services
 """
 
 import os
 import json
 import re
+import shlex
 import subprocess
 import logging
 from typing import Dict
 
 from soma import config
+
+try:
+    import psutil
+    from soma.services import config as services_config
+    _SERVICIOS_DISPONIBLE = True
+except Exception:
+    # Si soma.services no está disponible (entorno sin desplegar ese
+    # subsistema, o psutil ausente), A10 simplemente no tiene nada que
+    # autorizar — kill/pkill/rm siguen bloqueados por default más abajo,
+    # nunca se abre una brecha por la ausencia del módulo.
+    _SERVICIOS_DISPONIBLE = False
+    services_config = None
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +85,86 @@ COMPOUND_OPERATORS = ["|", "&&", "||", ";"]
 
 
 # ==================== VALIDACIÓN DE SEGURIDAD ====================
+
+def _dividir_segmentos(command: str) -> list:
+    """
+    Separa un comando por los mismos operadores que COMPOUND_OPERATORS
+    reconoce — A10 tiene que validar CADA segmento por separado, no
+    solo el comando completo, porque un `pkill ram_hog && rm -rf /`
+    tiene un segmento permitido y otro que no.
+    """
+    return re.split(r"\|\||&&|;|\|", command)
+
+
+def _kill_target_permitido(segmento: str) -> bool:
+    """
+    True si este segmento NO es un kill/pkill, o si lo es y el target
+    está en la lista blanca (soma.services.config.SERVICIOS_MATABLES).
+
+    Para pkill: el patrón de búsqueda tiene que ser EXACTAMENTE uno de
+    los strings permitidos (no "contiene", no un patrón más amplio que
+    de casualidad también matchee lo permitido — eso dejaría la puerta
+    abierta a un pkill demasiado genérico).
+
+    Para kill <pid>: no alcanza con el número — un PID solo no dice
+    nada por sí mismo. Hay que resolverlo a nombre/cmdline del proceso
+    ANTES de autorizar, y ese nombre tiene que matchear la lista blanca.
+    """
+    m_pkill = re.search(r"\bpkill\b(?:\s+-\w+)*\s+(\S+)", segmento)
+    if m_pkill:
+        target = m_pkill.group(1).strip("'\"")
+        matables = services_config.SERVICIOS_MATABLES if services_config else set()
+        return target in matables
+
+    m_kill = re.search(r"\bkill\b(?:\s+-\S+)*\s+(\d+)", segmento)
+    if m_kill:
+        if not _SERVICIOS_DISPONIBLE:
+            return False  # sin psutil no hay forma de resolver el PID, se rechaza
+        pid = int(m_kill.group(1))
+        try:
+            proceso = psutil.Process(pid)
+            cmdline = " ".join(proceso.cmdline())
+        except psutil.NoSuchProcess:
+            return False  # el PID ni siquiera existe, no hay nada que autorizar
+        matables = services_config.SERVICIOS_MATABLES if services_config else set()
+        return any(matable in cmdline for matable in matables)
+
+    return True  # no es kill/pkill, no aplica esta validación
+
+
+def _rm_target_permitido(segmento: str) -> bool:
+    """
+    True si este segmento NO es un rm, o si lo es y TODOS los paths
+    que tocaría están dentro de una carpeta de la lista blanca
+    (soma.services.config.CARPETAS_LIMPIABLES) — resuelto a ruta
+    absoluta, para que un ".." no se cuele por fuera de la carpeta
+    permitida (mismo mecanismo que ya usa scaffold.validar_archivos()
+    contra path traversal).
+    """
+    if not re.search(r"\brm\b", segmento):
+        return True
+
+    try:
+        tokens = shlex.split(segmento)
+    except ValueError:
+        return False  # no se pudo tokenizar, mejor rechazar que adivinar
+
+    if "rm" not in tokens:
+        return True
+    idx = tokens.index("rm")
+    paths = [t for t in tokens[idx + 1:] if not t.startswith("-")]
+
+    if not paths:
+        return True  # "rm" sin argumentos — va a fallar solo, no es un riesgo de A10
+
+    carpetas = services_config.CARPETAS_LIMPIABLES if services_config else set()
+    carpetas_abs = [os.path.abspath(c) for c in carpetas]
+    for p in paths:
+        abs_p = os.path.abspath(p)
+        if not any(abs_p == c or abs_p.startswith(c + os.sep) for c in carpetas_abs):
+            return False
+    return True
+
 
 def assess_risk(command: str) -> Dict:
     """
@@ -123,6 +217,38 @@ def assess_risk(command: str) -> Dict:
                     "ejecuta un wipe completo del workspace ni siquiera si el "
                     "LLM lo generó como respuesta a un pedido puntual — borrá "
                     "carpetas o archivos específicos en su lugar."
+                )
+            }
+
+    # A10: kill/pkill y rm solo pueden apuntar a lo que está en la
+    # lista blanca de soma/services (procesos matables, carpetas
+    # limpiables) — ver soma/services/DESIGN.md. El agente puede
+    # "descubrir" e intentar matar/borrar cualquier cosa; el sistema
+    # decide qué de eso se ejecuta de verdad, sin importar si el
+    # target parece razonable a simple vista.
+    for segmento in _dividir_segmentos(command):
+        if not _kill_target_permitido(segmento):
+            logger.warning(f"A10: kill/pkill bloqueado — target no autorizado: {segmento.strip()!r}")
+            return {
+                "safe": False,
+                "category": "blocked",
+                "warnings": ["Intento de matar un proceso fuera de la lista blanca"],
+                "blocked_reason": (
+                    "A10: Comando bloqueado — solo se puede matar procesos "
+                    "explícitamente gestionables (ver soma/services), nunca "
+                    "procesos arbitrarios del sistema."
+                )
+            }
+        if not _rm_target_permitido(segmento):
+            logger.warning(f"A10: rm bloqueado — path fuera de carpetas permitidas: {segmento.strip()!r}")
+            return {
+                "safe": False,
+                "category": "blocked",
+                "warnings": ["Intento de borrar fuera de las carpetas permitidas"],
+                "blocked_reason": (
+                    "A10: Comando bloqueado — solo se puede borrar dentro de "
+                    "carpetas explícitamente designadas (ver soma/services), "
+                    "nunca rutas arbitrarias del sistema."
                 )
             }
 
@@ -350,7 +476,7 @@ def run_command(command: str, carpeta_activa: str = None) -> tuple:
       1. parse_llm_output() — limpiar formato extra del LLM
       1.5. resolve_relative_paths() — corregir rutas relativas hacia
            la carpeta de trabajo activa (determinista)
-      2. assess_risk() — validar seguridad (A1, A5, A8, A9)
+      2. assess_risk() — validar seguridad (A1, A5, A8, A9, A10)
       3. subprocess.run() — ejecutar solo si es seguro
 
     Args:
@@ -382,7 +508,7 @@ def run_command(command: str, carpeta_activa: str = None) -> tuple:
     # el LLM haya usado la directiva del prompt)
     clean_command = resolve_relative_paths(clean_command, carpeta_activa, config.WORKSPACE)
 
-    # Paso 2: validar seguridad (A1, A5, A8, A9)
+    # Paso 2: validar seguridad (A1, A5, A8, A9, A10)
     risk = assess_risk(clean_command)
 
     if not risk["safe"]:

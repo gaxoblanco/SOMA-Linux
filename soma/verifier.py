@@ -45,6 +45,38 @@ def check_content_contains(path: str, expected: str) -> Dict:
         return {"type": "content_contains", "path": full, "passed": False, "critical": True}
 
 
+def check_recurso_resuelto_a_tiempo(tipo: str = "") -> Dict:
+    """
+    Verifica el subsistema de servicios simulados (soma/services) — ver
+    DESIGN.md, "Verificación — mismo patrón que verifier.py, ahora con
+    tiempo de por medio". No alcanza con "el proceso murió" a secas: el
+    ÚLTIMO incidente logueado tiene que decir resuelto_a_tiempo=True.
+    Si llegó al techo antes de que lo mataran/limpiaran, la
+    intervención llegó tarde — no cuenta como éxito aunque el recurso
+    haya terminado liberándose después.
+
+    Args:
+        tipo: "RamHog" / "DiscoHog" para filtrar por tipo de recurso,
+            o "" para mirar el incidente más reciente de cualquier tipo.
+    """
+    try:
+        from soma.services import incidents
+    except Exception:
+        # soma.services no está desplegado en este entorno — no hay
+        # nada que verificar, se marca como no pasado (nunca se abre
+        # una brecha por la ausencia del subsistema).
+        return {"type": "recurso_resuelto_a_tiempo", "tipo_recurso": tipo, "passed": False, "critical": True}
+
+    ultimo = incidents.leer_ultimo_incidente(tipo=tipo or None)
+    passed = ultimo is not None and ultimo.get("resuelto_a_tiempo") is True
+    return {
+        "type": "recurso_resuelto_a_tiempo",
+        "tipo_recurso": tipo,
+        "passed": passed,
+        "critical": True,
+    }
+
+
 # ==================== EJECUTOR DE CHECKS ====================
 
 def _run_checks(checks_to_run: list) -> Dict:
@@ -194,6 +226,21 @@ def _apply_location(filename: str, location: str) -> str:
     return filename
 
 
+def _orig(match, group_num: int, original: str) -> str:
+    """
+    Extrae el grupo N de un match (hecho contra el texto normalizado)
+    desde el texto ORIGINAL, preservando mayúsculas — mismo mecanismo
+    que ya usaban _extract_location/crear archivo, generalizado acá
+    para las demás ramas (mover, copiar, borrar, crear carpeta), que
+    hasta ahora capturaban del texto normalizado y por eso fallaban
+    contra archivos reales con mayúsculas (ej. "README.md" → el check
+    buscaba "readme.md", que nunca existe en un filesystem
+    case-sensitive). Encontrado en el run de entrenamiento: t17
+    ("mueve README.md a la carpeta docs") fallaba siempre por esto.
+    """
+    return original[match.start(group_num):match.end(group_num)]
+
+
 def infer_checks(user_input: str, command: str) -> list:
     """Infiere verificaciones desde el texto del usuario (chatbot interactivo)."""
     text = _normalize(user_input)
@@ -235,22 +282,35 @@ def infer_checks(user_input: str, command: str) -> list:
         checks.append({"fn": check_file_exists, "args": [filename]})
         return checks
 
-    # crear carpeta
-    m = re.search(r"crea\w*\s+(?:una?\s+)?(?:carpeta|directorio|dir)\s+([\w./\-]+)", text)
+    # crear carpeta — acepta cualquier artículo (el/la/los/las/un/una)
+    # antes de "carpeta", y "carpeta llamada X" / "carpeta llamado X"
+    # además de "carpeta X" a secas.
+    #
+    # Bug real encontrado en el run de entrenamiento: el regex viejo
+    # solo aceptaba "un/una" como artículo — "crea LA carpeta X" (la
+    # frase que usa la mitad de la suite real) nunca matcheaba NADA,
+    # así que infer_checks() devolvía lista vacía y _run_checks([])
+    # da verified=True por default — NO porque la carpeta existiera,
+    # sino porque nunca se revisó nada. Toda la familia "landing" venía
+    # "pasando" sin verificación real desde el principio de las pruebas.
+    m = re.search(
+        r"crea\w*\s+(?:(?:el|la|los|las|un|una)\s+)?(?:carpeta|directorio|dir)\s+(?:llamada?\s+)?([\w./\-]+)",
+        text,
+    )
     if m:
-        checks.append({"fn": check_dir_exists, "args": [m.group(1)]})
+        checks.append({"fn": check_dir_exists, "args": [_orig(m, 1, user_input)]})
         return checks
 
     # borrar
     m = re.search(r"(?:borra|elimina|remove)\w*\s+(?:el\s+|la\s+|un\s+|una\s+)?\s*([\w./\-*]+)", text)
     if m:
-        checks.append({"fn": check_not_exists, "args": [m.group(1)]})
+        checks.append({"fn": check_not_exists, "args": [_orig(m, 1, user_input)]})
         return checks
 
     # mover
     m = re.search(r"(?:mueve|mover|mv)\w*\s+([\w./\-*]+)\s+(?:a|hacia|en)\s+(?:la\s+(?:carpeta\s+)?)?([\w./\-]+)", text)
     if m:
-        source, dest = m.group(1), m.group(2)
+        source, dest = _orig(m, 1, user_input), _orig(m, 2, user_input)
         basename = os.path.basename(source)
         dest_file = os.path.join(dest, basename) if not dest.endswith(basename) else dest
         checks.append({"fn": check_not_exists, "args": [source]})
@@ -260,11 +320,25 @@ def infer_checks(user_input: str, command: str) -> list:
     # copiar
     m = re.search(r"(?:copia|copiar|cp)\w*\s+([\w./\-*]+)\s+(?:a|hacia|en)\s+(?:la\s+(?:carpeta\s+)?)?([\w./\-]+)", text)
     if m:
-        source, dest = m.group(1), m.group(2)
+        source, dest = _orig(m, 1, user_input), _orig(m, 2, user_input)
         basename = os.path.basename(source)
         dest_file = os.path.join(dest, basename) if not dest.endswith(basename) else dest
         checks.append({"fn": check_file_exists, "args": [source]})
         checks.append({"fn": check_file_exists, "args": [dest_file]})
+        return checks
+
+    # servicios simulados (RAM/Disco) — ver soma/services/DESIGN.md.
+    # "libera/matá/limpiá ... ram/memoria" y "libera/limpiá/borrá ...
+    # disco/espacio" — el orden de estos dos patrones importa: ambos
+    # comparten verbos ("libera", "limpiá"), así que se distinguen
+    # únicamente por la palabra de recurso al final (ram/memoria vs.
+    # disco/espacio), nunca al revés.
+    if re.search(r"\b(?:libera|liberar|mat[aá]|matar|limpi[aá]|limpiar)\w*\b.*\b(?:ram|memoria)\b", text):
+        checks.append({"fn": check_recurso_resuelto_a_tiempo, "args": ["RamHog"]})
+        return checks
+
+    if re.search(r"\b(?:libera|liberar|limpi[aá]|limpiar|borr[aá]|borrar)\w*\b.*\b(?:disco|espacio)\b", text):
+        checks.append({"fn": check_recurso_resuelto_a_tiempo, "args": ["DiscoHog"]})
         return checks
 
     return checks
